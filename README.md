@@ -1,251 +1,354 @@
 # 东软颐养中心后台管理系统（NeusoftElderlyCareCenter）
 
-根据《东软颐养中心-需求规格说明书》完成的颐养中心后台管理系统，采用前后端分离架构：
+> 最近更新：2026-12-26（已完成基础需求、角色/业务三阶段扩展、运营优化四阶段 P0–P3、线上部署与 GitHub 同步）
 
-- **后端**：Spring Boot 3.5 + MyBatis-Plus 3.5 + MySQL + JWT（自行实现 HS256 令牌）+ 参数校验
-- **前端**：Vue 3 + Vue Router + Vuex + Element Plus + Axios + Vite
-- **数据库**：MySQL，库名 `yyzx`，脚本见根目录 `yyzx.sql`
+## 交接摘要（下一个会话先看这里）
 
-前端构建产物已输出到 `src/main/resources/static`，启动后端后访问 <http://localhost:8080/> 即可直接使用完整系统。
-
-> **线上部署**：已部署至 <https://care.audience.ink/>（阿里云 ECS + Caddy + MySQL 8 + systemd），详细部署结构与更新方式见 [`deploy/README.md`](deploy/README.md)。
+| 项目 | 当前状态 |
+| --- | --- |
+| 线上地址 | <https://care.audience.ink/> |
+| 服务自检 | <https://care.audience.ink/api/ping> |
+| GitHub 仓库 | <https://github.com/Audience333/NeusoftElderlyCareCenter>（`main` 分支，公开） |
+| 技术栈 | Spring Boot 3.5.16 + MyBatis-Plus 3.5.19 + MySQL 8 + JWT + Vue 3 + Element Plus + Vuex + Vite |
+| 本地开发目录 | `E:\NeusoftElderlyCareCenter` |
+| 线上部署 | 阿里云 ECS（Ubuntu 24.04）+ Caddy（自动 HTTPS）+ systemd `elderly-care.service` + MySQL 8（库名 `yyzx`） |
+| 前端形态 | 管理端为 Vue SPA；家属端/长者端为同一 SPA 内的 H5 响应式页面（`/#/family/home`），不依赖微信开发者工具或 AppID |
+| 默认管理员 | `admin / admin`（另有 `admin1`、`admin2`，密码与账号相同；**上线后建议修改默认密码**） |
+| 数据库初始化 | `SchemaUpgrade` 启动时幂等扩表、补角色/菜单/演示数据；`yyzx.sql` 保持原始脚本，不手工改表 |
+| 部署配置 | 仓库 `deploy/` 目录（`README.md`、`elderly-care.service`、`Caddyfile.care.audience.ink`） |
+| 敏感信息 | 线上数据库密码、JWT 密钥只存在服务器 `/srv/elderly-care/.env`（权限 600）；SSH 私钥不进入仓库 |
 
 ---
 
-## 一、已实现功能
+## 一、项目概览
 
-### 1. 系统管理员（角色 ID = 1）
+根据《东软颐养中心-需求规格说明书》完成的颐养中心后台管理系统，覆盖老人从入住评估、入住登记、床位分配、护理计划与执行、日常照护、外出/就医/退住、费用合同、家属沟通、感染控制、物资设备、应急管理到审计与经营分析的完整业务闭环。
 
-| 模块 | 功能 |
-| --- | --- |
-| 登录 | 登录编码 + 密码登录，JWT 鉴权，按角色返回菜单；内置 `admin`、`admin1`、`admin2` 三个管理员，密码与账号相同 |
-| 入住登记 | 默认查询自理老人，支持按姓名模糊、老人类型（自理/护理）查询；新增入住登记（年龄根据出生日期自动计算、楼栋固定 606、房间按楼层分组、床位根据房间联动查询空闲床位、合同到期时间不得早于入住时间）；编辑客户（合同到期时间变更时同步当前床位使用结束时间）；删除客户（逻辑删除、床位恢复空闲、当前床位使用详情失效） |
-| 退住登记 | 按客户姓名模糊查询退住申请；审批通过/不通过，生成审批人和审批时间；正常退住、死亡退住审核通过后当前床位改为空闲，保留床位不改变床位状态 |
-| 外出登记 | 按客户姓名模糊查询外出申请；审批通过/不通过，通过后当前床位改为“外出”；展示实际回院时间 |
-| 床位示意图 | 统计总床位、空闲、有人、外出数量；按楼层（默认一楼）展示房间和床位，住客姓名显示在床位上 |
-| 床位管理 | 按客户姓名、入住日期、使用状态（正在使用/使用历史/全部）查询床位使用详情；仅允许修改结束时间；床位调换（只能调换到空闲床位、当天办理、旧记录失效、新记录从当天开始、床位状态及客户房间/床位同步更新） |
-| 护理级别 | 默认查询启用状态，可按状态查询；添加护理级别；仅修改状态；护理项目配置（已配置列表移除、启用且未配置项目批量添加） |
-| 护理项目 | 默认查询启用状态，按状态和名称模糊查询；添加、修改、逻辑删除；停用或删除时自动从护理级别项目配置中剔除，但不影响客户已有护理项目 |
-| 客户护理设置 | 查询客户；未设置级别的客户可设置护理级别；选择级别后展示该级别全部护理项目，可批量添加购买数量、购买日期（当前日期）、到期日期（默认 3 个月后）；已设置级别的客户移除级别时级联移除当前级别的护理项目 |
-| 护理记录 | 按客户查询护理记录，可逻辑移除护理记录 |
-| 设置服务对象 | 按管家姓名模糊查询健康管家；设置/查看/移除管家服务的客户；仅无管家客户可被添加，一个客户只能有一个管家，移除不影响护理记录 |
-| 服务关注 | 查看客户已购护理项目及状态（到期/未到期、欠费/数量正常）；续费（总数量 = 原有数量 + 新增数量、更新到期时间）；移除护理项目；购买护理项目（仅展示当前客户未拥有的启用项目，默认为数量 1、到期时间为当前日期） |
-| 基础数据维护 | 查询系统用户和角色列表；新增/编辑/删除用户、配置角色；新增员工未填写密码时默认设置为手机号码后 6 位；健康管家被删除时服务客户自动释放 |
-| 菜单与权限 | 管理员菜单与健康管家菜单均由数据库角色菜单关联构建，后端按 `/api/admin/**` 与 `/api/health/**` 做角色隔离 |
-
-### 2. 健康管家 / 护工（角色 ID = 2）
-
-| 模块 | 功能 |
-| --- | --- |
-| 登录 | 使用登录编码 + 密码登录，仅能访问健康管家功能 |
-| 日常护理 | 查询自己服务的客户（姓名模糊）；选择客户查看其所有护理项目及状态；对项目进行护理，填写护理时间、护理数量、护理内容，生成护理记录并同步扣减该项目剩余护理数量 |
-| 服务对象护理记录 | 查询自己服务的客户，查看客户护理记录，可移除（隐藏）护理记录 |
-| 外出申请 | 查询自己服务的客户并提交外出申请（外出事由、外出时间、预计回院时间、陪同人信息，审批状态默认已提交）；查询自己客户的外出申请列表；老人回院后登记实际回院时间（已通过申请回院后床位恢复为有人） |
-| 退住申请 | 查询自己服务的客户并提交退住申请（退住类型、退住原因、退住时间，审批状态默认已提交）；查询自己客户的退住申请列表 |
+- **后端**：Spring Boot 3.5、MyBatis-Plus、JdbcTemplate（扩展模块）、MySQL、自实现 HS256 JWT、参数校验、统一响应与异常处理、操作日志拦截器
+- **前端**：Vue 3、Vue Router（Hash 模式）、Vuex（登录状态持久化）、Element Plus、Axios、Vite
+- **前端静态产物**：已构建到 `src/main/resources/static`，由 Spring Boot 直接托管；`frontend/` 保留完整源码
 
 ---
 
-## 二、目录结构
+## 二、已完成功能
+
+### 2.1 系统管理员（角色 1）
+
+| 模块 | 已实现功能 |
+| --- | --- |
+| 登录 | 登录编码 + 密码登录，JWT 鉴权，按角色返回数据库菜单树；内置 `admin`、`admin1`、`admin2` |
+| 入住登记 | 默认查询自理老人，按姓名模糊/老人类型（自理/护理）查询；新增入住（出生日期自动算年龄、楼栋固定 606、房间按楼层分组、床位随房间联动空闲床位、合同到期不得早于入住）；编辑客户（合同到期时间变更同步当前床位使用结束时间）；删除客户（逻辑删除、释放床位进入待清洁、隐藏当前床位详情） |
+| 退住登记 | 按客户姓名模糊查询退住申请；审批通过/不通过并记录审批人、审批时间；正常退住/死亡退住通过后更新居住状态并释放床位（进入待清洁/待终末消毒），保留床位不变；向家属发送通知 |
+| 外出登记 | 按客户姓名模糊查询外出申请；审批通过/不通过并记录审批信息；通过后床位置“外出”并同步居住状态；展示实际回院时间 |
+| 床位示意图 | 统计总床位、可用空闲、有人、外出、待清洁/消毒、维修/停用；按楼层展示房间类型、床位类型、住客姓名及维修/消毒等服务状态 |
+| 床位管理 | 按客户姓名、入住日期、使用状态（正在使用/使用历史/全部）查询床位使用详情；仅修改结束时间；床位调换（只允许空闲可用床、当天办理、旧记录失效、新记录从当天开始、旧床进入待清洁、客户信息同步） |
+| 护理级别 | 默认查询启用状态，支持状态筛选；添加级别；仅修改状态；配置护理项目（已配置移除、启用未配置项批量添加） |
+| 护理项目 | 默认查询启用状态，按状态/名称模糊查询；添加、修改、逻辑删除；停用或删除自动从级别配置剔除，不影响客户已有项目 |
+| 客户护理设置 | 查询客户；无级别客户可设置级别；选择级别后展示级别内全部项目并批量添加购买数量（默认 1）、购买日期（当天）、到期日期（默认 3 个月后）；移除级别时级联移除该级别下客户护理项目 |
+| 护理记录 | 按客户查询护理记录；逻辑移除 |
+| 设置服务对象 | 按管家姓名模糊查询健康管家；查看/添加/移除管家服务客户；仅无管家客户可添加；移除不影响护理记录 |
+| 服务关注 | 查看客户已购护理项目及状态（到期/未到期、欠费/数量正常）；续费（总数量 = 原有 + 新增、更新到期时间）；移除项目；购买项目（仅未拥有启用项目，数量默认 1、到期默认当天） |
+| 基础数据维护 | 查询用户、角色；新增/编辑/删除用户、分配角色；新增员工密码留空默认手机号后 6 位；删除健康管家自动释放服务客户 |
+| 运营中心 | 管理员可进入 `/ops/center` 使用四阶段运营优化全部模块（详见 2.6） |
+
+### 2.2 健康管家 / 护工（角色 2）
+
+| 模块 | 已实现功能 |
+| --- | --- |
+| 登录 | 登录编码 + 密码登录，仅访问健康管家接口与菜单 |
+| 日常护理 | 查询自己服务客户（姓名模糊）；查看客户护理项目及状态；对项目进行护理（护理时间、数量、内容），生成护理记录并同步扣减剩余数量 |
+| 服务对象护理记录 | 查询自己服务客户，查看客户护理记录并逻辑移除 |
+| 外出申请 | 为自己服务客户提交外出申请（外出事由、外出/预计回院时间、陪同人信息、外出类型，审批状态默认已提交）；查询申请列表；回院后登记实际回院时间，恢复床位“有人”并通知家属 |
+| 退住申请 | 为自己服务客户提交退住申请（退住类型、原因、时间，审批状态默认已提交）；查询申请列表 |
+
+### 2.3 第一阶段扩展角色
+
+| 角色 | 已实现功能 |
+| --- | --- |
+| 家属/监护人（角色 3） | 独立 H5 移动端 `/#/family/home`：查看老人概况、护理项目/记录、外出退住动态、合同到期提醒、账单与支付记录、通知提醒；在线支付账单；在线续费（自动生成已支付账单）；提交探视/外出/退住意向；投诉/建议/评价；查看申请与服务单进度 |
+| 护士/护士长（角色 4） | 工作台 `/nurse/workbench`；按账号数据范围（`scope_type=ALL/FLOOR` + `scope_value`）查看负责楼层客户；调整护理计划（添加/移除护理项目）；审核护理记录（通过/退回 + 意见）；上报/处置异常事件；合同到期、异常护理项目、待跟进事件提醒 |
+| 院长/运营主管（角色 5） | 运营看板（床位使用率、客户、月度入住/退住/外出/护理记录/收费、应收、逾期账单、欠费项目、趋势、护理级别分布、待办）；异常事件审核/关闭；退费申请审批（通过后自动冲减账单已付金额与状态） |
+| 前台/客服（角色 6） | 工作台 `/reception/workbench`；客户基本资料查询（身份证脱敏）；探视登记与状态流转（受探视限制拦截）；服务工单（呼叫/投诉/建议/评价/工单）新建与处理；家属申请意向处理；活动排期与报名/签到管理 |
+
+### 2.4 第二阶段扩展角色
+
+| 角色 | 已实现功能 |
+| --- | --- |
+| 营养师/膳食管理员（角色 7） | 饮食偏好与忌口查看/新增/编辑（复用 `customerpreference`）；菜品库增删改查（复用 `food`）；膳食日历按星期/餐次/口味编排与移除（复用 `meal`） |
+| 财务/收费员（角色 8） | 财务汇总（账单数、待收、本月实收、退款、按费用类型统计）；账单筛选/新建/批量生成/取消；部分或全额收款、自动生成发票号、收款记录；退款申请提交；退款记录查询 |
+| 入住评估师/销售顾问（角色 9） | 意向客户跟进 CRUD（来源、意向等级、状态、下次跟进、备注）；入住评估 CRUD（自理/认知/行动/风险评分、推荐护理级别，自动把线索状态更新为“已评估”）；空余床位、合同到期与待跟进提醒 |
+
+### 2.5 第三阶段扩展角色
+
+| 角色 | 已实现功能 |
+| --- | --- |
+| 药房/用药管理员（角色 10） | 药品库存/效期 CRUD 与库存不足/近效期/已过期预警；查看客户过敏/注意事项；按医嘱制定用药计划、停用计划；发药执行自动扣减库存；特殊药品强制填写复核人（双人复核）；用药记录查询 |
+| 质量/审计/感控员（角色 11） | 只读查看操作日志（非 GET 业务操作自动记录）、护理记录抽查（含审核信息/隐藏状态）、审批记录（退住/外出/退费）、异常事件；导出操作日志/护理记录 CSV 审计报表（带 BOM） |
+| 志愿者/活动人员（角色 12） | 查看活动排期；为老人报名活动、活动签到并记录服务时长；查看个人累计服务时长与明细；账号带 `expire_time` 有效期，过期禁止登录 |
+| 老人本人（角色 13） | H5 长者自助端 `/#/family/home`：仅查看本人信息、一键呼叫护工、评价/服务单；后端限制长者账号不可续费、提交申请或支付账单 |
+
+### 2.6 运营优化四阶段（P0–P3，运营中心 `/ops/center`）
+
+“运营中心”对角色 1/4/5/6/8/11/14 开放；后勤/维修员仅展示床位运维与设备/应急模块。
+
+| 阶段 | 已实现功能 |
+| --- | --- |
+| **P0 安全底座** | 床位双状态模型：使用状态（空闲/有人/外出）+ 服务状态（NORMAL/CLEANING/DISINFECTING/FAULT_PENDING/MAINTENANCE/DISABLED/SCRAPPED），可用床位统一判定“空闲 + 服务正常 + 已启用”；故障报修→受理→维修完成→验收→清洁消毒→恢复可用/报废闭环；在用床故障自动标记 `FAULT_PENDING`、生成护理异常事件、通知家属、应急调换到可用床；退住/删除客户/床位调换后旧床进入待清洁/待终末消毒，不直接可分配；调换与入住/空床查询统一排除不可用床 |
+| **P1 精细化运营** | 房间能力档案（房间类型/容量/隔离能力/负压/性别政策/照护分区/价格档位/状态）；床位类型字典（标准/电动/防压疮/加宽承重/隔离床）；隔离评估（空气传播→负压隔离单人房；飞沫/接触/保护性/耐药菌/发热→单人房），不满足时阻止并支持院长审批特批；隔离解除/退住触发终末消毒；居住状态与居住类型（试住/短租/喘息/临时等）；保留床位/短住/喘息/预约登记与释放；评估复评（入院/定期/返院/变更，风险等级、下次复评日期，可同步调整护理级别）；风险标签；护理计划；护理任务（负责人、截止时间、逾期标记、完成/取消）；交接班；员工排班；合同台账/续签（同步客户合同到期日）；房型价目规则与按天费用试算；家属联系人绑定/授权接送/紧急联系人/优先级；知情同意书（待签署/已签署/作废）；探视限制（生效期间前台创建探视被拦截）；通知记录；服务工单满意度回访 |
+| **P2 应急与协同** | 设备资产与借出/归还/逾期标记；个人物品登记/归还/处置；个人自带药登记/退回/销毁/过期标记；应急预案库；演练与整改记录；应急物资库存不足/临期/过期预警；应急事件上报与结束；离线应急登记与恢复后同步补录；数据备份记录与恢复演练记录 |
+| **P3 智能运营** | 统一预警中心 `/api/ops/alerts`：故障超时/待验收、清洁消毒超时/不合格、近 90 天重复故障预防性维护建议、隔离到期、合同到期（30 天）、逾期账单、外出超期、保留床位到期、护理任务逾期、复评到期、设备借用逾期、应急物资不足/临期/过期、服务工单超时、特批/退费待审批、知情同意待签署；运营分析 `/api/ops/analytics`：床位状态汇总、故障未闭环/平均维修时长/验收合格率/重复故障床、清洁待办与平均周转、隔离房与隔离人数、任务逾期/完成、应收/逾期账单/待审批退款、满意度/工单、设备借还/物资、应急计划演练事件/离线待同步/恢复演练、平均住养天数/本月入住退住、预警数；预警中心页面 `/ops/center` → 预警分析 |
+
+### 2.7 公共能力
+
+- JWT 登录鉴权、账号启用状态与 `expire_time` 校验
+- 角色接口前缀隔离（见“接口约定”）
+- 非 GET 业务操作自动写入 `operation_log`（操作日志/审计）
+- 关键业务动作向家属端写入 `notification_record`（床位调整、隔离安排/解除、退住办理、回院等）
+- 数据范围：护士按楼层（`user.scope_type/scope_value`）、家属按 `family_customer` 绑定、健康管家按 `customer.user_id`
+- 统一异常处理、参数校验、敏感字段脱敏（前台身份证、家属端不展示诊断）
+- `SchemaUpgrade` 自动幂等升级数据库结构、角色、菜单与演示数据
+
+---
+
+## 三、目录结构
 
 ```
 NeusoftElderlyCareCenter
-├── pom.xml                                   # 后端 Maven 配置
-├── yyzx.sql                                  # 数据库脚本（库名 yyzx）
-├── README.md
+├── pom.xml
+├── yyzx.sql                                  # 原始数据库脚本（库名 yyzx），保持不动
+├── README.md                                 # 本交接文档
+├── deploy/
+│   ├── README.md                             # 线上部署结构与更新流程
+│   ├── elderly-care.service                  # systemd 服务模板
+│   └── Caddyfile.care.audience.ink           # Caddy 站点配置片段
 ├── src/main/java/com/neusoft/elderlycare
-│   ├── ElderlyCareApplication.java           # 启动类（@MapperScan）
-│   ├── common/                               # Result、业务异常、全局异常处理
-│   ├── config/                               # JWT 拦截器、CORS、内置管理员初始化
-│   ├── controller/                           # Auth / Customer / Bed / Nurse / User / HealthWorker
-│   ├── dto/                                  # 请求参数对象
-│   ├── entity/                               # 数据库实体（含展示用 @TableField(exist=false) 字段）
+│   ├── ElderlyCareApplication.java
+│   ├── common/                               # Result、BusinessException、GlobalExceptionHandler、RowUtil
+│   ├── config/                               # AuthInterceptor、WebConfig(CORS)、DataInitializer、SchemaUpgrade
+│   ├── controller/                           # Auth/Customer/Bed/Nurse/User/HealthWorker/Family/NurseWork/Director/Reception/Diet/Finance/Assessor/Pharmacist/Audit/Volunteer/Ops/Health
+│   ├── dto/                                  # 请求 DTO
+│   ├── entity/                               # MyBatis-Plus 实体（含 @TableField(exist=false) 展示字段）
 │   ├── mapper/                               # MyBatis-Plus BaseMapper
-│   ├── service/                              # 业务逻辑与事务控制
-│   └── util/                                 # JwtUtil、当前登录用户上下文
+│   ├── service/
+│   │   ├── AuthService / CustomerService / BedService / BedOpsService / NurseService
+│   │   ├── HealthService / UserService / FamilyService / NurseWorkService / DirectorService
+│   │   ├── ReceptionService / ActivityService / DietService / FinanceService / AssessorService
+│   │   ├── PharmacistService / AuditService / OperationLogService
+│   │   └── OpsBedService / OpsCareService / OpsSupportService / OpsInsightService
+│   └── util/                                 # JwtUtil、UserContext
 ├── src/main/resources
-│   ├── application.yml                       # 端口、数据源、Jackson、JWT 配置
-│   └── static/                               # 前端构建产物（由 Vite 生成）
-└── frontend                                  # Vue 3 + Element Plus 前端工程
-    ├── package.json
-    ├── vite.config.js                        # /api 代理到 8080，构建输出到后端 static
+│   ├── application.yml                       # 本地默认端口 8080、root/123456（线上由环境变量覆盖）
+│   └── static/                               # 前端构建产物（Vite 生成，提交到仓库）
+└── frontend                                  # Vue 3 + Element Plus 源码
+    ├── package.json / package-lock.json / vite.config.js
+    ├── public/favicon.ico
     └── src
-        ├── api/request.js                    # Axios 封装、Token、统一错误处理
-        ├── store/index.js                    # Vuex 登录状态持久化
-        ├── router/index.js                   # 路由与角色守卫
-        ├── layout/MainLayout.vue             # 后台布局、动态菜单
-        ├── utils/format.js                   # 日期、状态映射工具
-        └── views/                            # 登录页、管理员页面、健康管家页面
+        ├── api/request.js                    # Axios、Token、统一错误提示
+        ├── store/index.js                    # Vuex 登录态持久化
+        ├── router/index.js                   # 路由、角色守卫、defaultPath(roleId)
+        ├── layout/MainLayout.vue             # 管理端布局、动态菜单
+        ├── utils/format.js
+        └── views
+            ├── Login.vue / BedMap.vue / BedManage.vue / CheckIn.vue / CheckOut.vue / OutRecords.vue
+            ├── NurseLevel.vue / NurseItem.vue / NurseSetting.vue / NurseRecords.vue / ServiceSetting.vue / ServiceCare.vue / UserList.vue
+            ├── DailyNurse.vue / WorkerRecords.vue
+            ├── admin/AdminCheckOut.vue、AdminOutRecords.vue
+            ├── worker/WorkerBackdown.vue、WorkerOutward.vue
+            ├── family/FamilyPortal.vue       # 家属/老人 H5 端
+            ├── NurseWorkbench.vue / DirectorDashboard.vue / ReceptionWorkbench.vue
+            ├── DietManage.vue / FinanceBills.vue / AssessorWorkbench.vue
+            ├── PharmacistWorkbench.vue / AuditWorkbench.vue / VolunteerActivities.vue
+            ├── OpsCenter.vue                 # 运营中心主容器（按角色显示模块）
+            └── ops/OpsAlerts.vue、OpsBed.vue、OpsCare.vue、OpsResident.vue、OpsSupport.vue
 ```
 
-### 3. 第一阶段扩展角色
+---
 
-| 角色 | 说明 |
-| --- | --- |
-| 家属/监护人（角色 3） | 独立 H5 移动端（`/#/family/home`）：绑定老人、查看护理项目/护理记录/外出退住动态/合同到期/账单、在线支付、在线续费、提交探视/外出/退住意向、投诉建议评价 |
-| 护士/护士长（角色 4） | 按数据范围（全机构/楼层，账号字段 `scope_type/scope_value`）查看客户与护理项目；调整护理计划；审核护理记录（通过/退回）；上报与处置异常事件；合同到期、异常护理项目、待跟进事件提醒 |
-| 院长/运营主管（角色 5） | 运营看板（床位使用率、客户、月度入住退住外出、收费、待收、欠费、到期合同、6 个月趋势、护理级别分布、待办事项）；异常事件审核；退费申请审批 |
-| 前台/客服（角色 6） | 客户基本资料查询（身份证脱敏）；探视登记与状态更新；服务工单（含家属端呼叫/投诉/建议/评价）处理；家属申请意向处理；活动排期与报名签到管理 |
+## 四、环境版本
 
-### 4. 第二阶段扩展角色
-
-| 角色 | 说明 |
-| --- | --- |
-| 营养师/膳食管理员（角色 7） | 饮食偏好与忌口查看/维护；菜品库维护；膳食日历（按星期/餐次/口味编排，复用 `food`、`meal`、`customerpreference` 表） |
-| 财务/收费员（角色 8） | 财务汇总（待收、本月实收、退款、按费用类型统计）；账单新建、批量生成、取消；部分/全额收款及自动发票号；退款申请（提交院长审批） |
-| 入住评估师/销售顾问（角色 9） | 意向客户跟进管理；入住评估评分与推荐护理级别；空余床位列表、合同到期与待跟进提醒 |
-
-### 5. 第三阶段扩展角色
-
-| 角色 | 说明 |
-| --- | --- |
-| 药房/用药管理员（角色 10） | 药品库存与效期管理、库存不足/近效期/已过期预警；按医嘱制定用药计划；发药执行并扣减库存，特殊药品强制双人复核；用药记录查询 |
-| 质量/审计/感控员（角色 11） | 只读查看操作日志（所有非 GET 业务操作自动记录）、护理记录抽查、审批记录、异常事件；支持导出操作日志/护理记录 CSV 审计报表 |
-| 志愿者/活动人员（角色 12） | 查看活动排期；为老人报名、签到并记录服务时长；个人累计服务时长与明细；账号带有效期（过期自动禁止登录） |
-| 老人本人（角色 13） | 复用 H5 移动端，仅可查看本人信息、发起一键呼叫与评价，不可办理续费/申请/支付；页面按长者自助模式展示 |
-
-### 6. 运营优化四阶段（P0–P3，角色 1/4/5/6/8/11/14 可进入“运营中心”）
-
-| 阶段 | 已实现能力 |
-| --- | --- |
-| **P0 安全底座** | 床位双状态模型（使用状态 + 服务状态：正常/待清洁/待终末消毒/故障待转移/维修中/停用/报废）；故障报修→受理→维修→验收→清洁消毒→恢复可用/报废闭环；占用床故障自动标记、生成异常事件、通知家属、应急调换；退住/删除客户/床位调换后旧床不会直接变空闲而是进入待清洁/待终末消毒，验收合格才恢复可用；入住/调换/空床查询统一校验“空闲+服务正常+已启用” |
-| **P1 精细化运营** | 房间能力档案（房间类型、床位数、隔离能力、负压、性别政策、照护分区、状态）；床位类型字典（标准/电动/防压疮/加宽承重/隔离床）；隔离评估（空气传播需负压单人房，飞沫/接触/保护性/耐药菌/发热需单人房）与特批审批；终末消毒记录；居住状态与居住类型（试住/短租/喘息/临时等）；保留床位登记与到期提醒；入院/定期/返院/变更评估与下次复评提醒、风险标签、护理计划、护理任务与逾期提醒、交接班、排班；合同台账与续签、房型价目与按天试算；家属联系人授权（授权接送/紧急联系人/优先级）、知情同意书、探视限制（生效期间前台预约探视被拦截）、通知记录；服务工单满意度回访 |
-| **P2 应急与协同** | 设备资产与借出/归还/逾期提醒；个人物品登记/归还；个人自带药登记/退回/销毁与过期提醒；应急预案库、演练与整改记录；应急物资库存不足/近效期/过期预警；应急事件上报与结束；断网/宕机离线应急登记与恢复后同步补录；数据备份记录与恢复演练记录 |
-| **P3 智能运营** | 统一预警中心（故障超时、清洁消毒超时、重复故障预防性维护建议、隔离到期、合同到期、逾期账单、外出超期、保留床位到期、护理任务逾期、复评到期、设备借用逾期、应急物资不足/临期/过期、服务工单超时、特批/退费待审批、知情同意待签署）；运营分析指标（床位状态分布、故障维修时效与合格率、清洁周转、隔离房占用、任务逾期率、应收/逾期账单、满意度、设备/物资/应急、平均住养天数、本月入住/退住等）；“运营中心”菜单对角色 1/4/5/6/8/11/14 开放，后勤维修账号仅展示床位运维与设备/应急模块 |
+| 组件 | 本地开发 | 线上服务器 |
+| --- | --- | --- |
+| JDK | Temurin 17 | OpenJDK 17 JRE Headless |
+| Maven | 3.9.16（`E:\Maven\apache-maven-3.9.16-bin\apache-maven-3.9.16`，用户配置 `C:\Users\Audience\.m2\settings.xml`） | 不上传 Maven，仅运行 jar |
+| Spring Boot | 3.5.16 | 同左 |
+| MyBatis-Plus | 3.5.19 | 同左 |
+| MySQL | 本机 8.x，`yyzx` | MySQL 8.0，库 `yyzx`，仅本机账号 `yyzx_user` |
+| Node.js | 24.x | 不需要（静态文件随 jar 打包） |
+| 反向代理 | 无（Vite 代理 `/api` → 8080） | Caddy（自动 HTTPS / Let's Encrypt） |
+| 进程管理 | `mvn spring-boot:run` 或 `java -jar` | systemd `elderly-care.service`，`-Xms256m -Xmx512m`，监听 `127.0.0.1:18088` |
+| 服务器 | — | 阿里云 ECS Ubuntu 24.04，1.6GB 内存（已配置 1GB Swap），40GB 磁盘 |
 
 ---
 
-## 三、环境版本
+## 五、本地运行与构建
 
-| 组件 | 版本 / 位置 |
-| --- | --- |
-| JDK | Temurin 17 |
-| Maven | 3.9.16，`E:\Maven\apache-maven-3.9.16-bin\apache-maven-3.9.16` |
-| Maven 用户配置 | `C:\Users\Audience\.m2\settings.xml`（阿里云镜像） |
-| 本地仓库 | `C:\Users\Audience\.m2\repository` |
-| Spring Boot | 3.5.16 |
-| MyBatis-Plus | 3.5.19 |
-| Node.js | 24.x（前端已构建，可直接使用无需重新安装） |
-| Vue | 3.5.x |
-| Element Plus | 2.14.x |
+### 1. 数据库
 
----
+1. 在本地 MySQL 执行 `yyzx.sql`（创建 `yyzx` 库与初始数据）。
+2. 确认 `src/main/resources/application.yml` 数据源（默认 `root / 123456`），或启动时用环境变量覆盖。
 
-## 四、运行方式
-
-### 1. 准备数据库
-
-1. 在 MySQL 中执行根目录的 `yyzx.sql`（会创建 `yyzx` 库并写入初始数据）。
-2. 确认 `src/main/resources/application.yml` 中的数据库账号密码（当前默认 `root / 123456`）。
-
-> 应用启动时会自动检查并补充内置管理员 `admin1`、`admin2`（密码与账号相同），已存在则不会重复创建。
-
-### 2. 启动后端（同时提供前端页面）
-
-在 IDEA 中运行 `ElderlyCareApplication`，或命令行：
+### 2. 启动后端
 
 ```bash
+cd E:\NeusoftElderlyCareCenter
 mvn spring-boot:run
-# 或打包后运行
+# 或
 mvn -DskipTests package
-java -jar target/elderly-care-center-1.0.0.jar
+java -jar target\elderly-care-center-1.0.0.jar
 ```
 
-启动成功后：
-
 - 系统页面：<http://localhost:8080/>
-- 服务自检：<http://localhost:8080/api/ping>（返回“东软颐养中心后台服务已启动”）
+- 服务自检：<http://localhost:8080/api/ping>
+- 首次启动或数据库为空时，`SchemaUpgrade` 会初始化扩展表和演示数据（约十几到二十几秒），等待日志出现“数据库扩展结构与初始数据（第一至第四阶段）检查完成”后再登录。
 
-### 3. 前端开发模式（可选）
-
-当前 `src/main/resources/static` 已是构建好的页面，直接使用后端即可；如需修改前端：
+### 3. 修改前端
 
 ```bash
 cd frontend
 npm install
 npm run dev      # http://localhost:5173，/api 代理到 8080
-npm run build    # 重新构建并输出到 ../src/main/resources/static
+npm run build    # 输出到 ../src/main/resources/static
 ```
 
-### 4. 初始账号
-
-| 角色 | 账号 | 密码 | 备注 |
-| --- | --- | --- | --- |
-| 系统管理员 | `admin` / `admin1` / `admin2` | 与账号相同 | 内置管理员 |
-| 健康管家 | `wuwei`、`chenxiaoming`、`zhangxing`、`wangnianhua`、`wuyou` | 与账号相同 | 原 SQL 初始数据 |
-| 家属/监护人 | `family_liu`（绑定刘茂元）、`family_sun`（绑定孙瑞英） | `123456` | H5 家属端 |
-| 护士/护士长 | `nurse_li` | `123456` | 数据范围：一楼 |
-| 院长/运营主管 | `director` | `123456` | 看板与审批 |
-| 前台/客服 | `reception` | `123456` | 前台工作台 |
-| 营养师/膳食管理员 | `dietitian` | `123456` | 膳食管理 |
-| 财务/收费员 | `finance` | `123456` | 财务管理 |
-| 入住评估师/销售顾问 | `assessor` | `123456` | 评估工作台 |
-| 药房/用药管理员 | `pharmacist` | `123456` | 药房工作台 |
-| 质量/审计/感控员 | `auditor` | `123456` | 只读监督与导出 |
-| 志愿者/活动人员 | `volunteer` | `123456` | 临时有效期账号（6 个月） |
-| 老人本人 | `elder_sun`（绑定孙瑞英） | `123456` | 长者自助端，仅查看/呼叫/评价 |
-| 后勤/维修员 | `maintenance` | `123456` | 运营中心：床位故障维修、设备与应急模块 |
-
-> 健康管家账号由管理员在“用户管理”中维护，后台不提供注册功能。
-> 应用启动时 `SchemaUpgrade` 会自动完成扩展表结构、扩展角色/菜单/演示账号和演示数据初始化，重复启动幂等，不会覆盖已有业务数据；首次启动扩展初始化约需十几到二十几秒，请等待日志出现“数据库扩展结构与初始数据（第一至第四阶段）检查完成”后再登录。
+> **重要**：修改前端后必须先 `npm run build`，再执行 `mvn -DskipTests package`，否则 jar 内仍是旧静态资源。修改后端后可直接 `mvn -DskipTests package`。
 
 ---
 
-## 五、接口约定
+## 六、线上部署
 
-- 除 `POST /api/auth/login`、`GET /api/ping` 外，所有 `/api/**` 接口都需要请求头：
-  `Authorization: Bearer <token>`
-- 统一响应格式：
+- 线上地址：<https://care.audience.ink/>（DNS A 记录已指向阿里云 ECS，Caddy 自动签发/续期 HTTPS 证书）
+- 后端 systemd：`elderly-care.service`，程序 `/srv/elderly-care/app.jar`，运行用户 `elderly`
+- 线上环境变量：`/srv/elderly-care/.env`（`SPRING_DATASOURCE_URL/USERNAME/PASSWORD`、`SERVER_ADDRESS=127.0.0.1`、`SERVER_PORT=18088`、`APP_JWT_SECRET`，权限 600，仅服务器维护）
+- 数据库：`yyzx`，专用账号 `yyzx_user`（仅本机访问）；初始化由首次部署完成，数据目录在 MySQL 默认位置
+- Caddy：`/etc/caddy/Caddyfile` 追加 `care.audience.ink` 站点，修改前自动备份为 `Caddyfile.bak.*`；原有 `audience.ink`、`admin.audience.ink`、`comment.audience.ink` 不受影响
+- 部署/更新步骤、systemd 模板、Caddy 片段见 [`deploy/README.md`](deploy/README.md)
+- 仓库不保存任何生产密钥或 SSH 私钥；`deploy/README.md` 中使用占位符 `<SSH私钥路径>`、`<服务器IP>`
 
-```json
-{ "code": 200, "msg": "操作成功", "data": {} }
-```
+---
 
-- **角色接口前缀隔离**：
-  - `/api/admin/**`：系统管理员（1）
-  - `/api/health/**`：健康管家（2）
-  - `/api/family/**`：家属/监护人（3）、老人本人（13）
-  - `/api/nurse/**`：护士/护士长（4）
-  - `/api/director/**`：院长/运营主管（5）
-  - `/api/reception/**`：前台/客服（6）
-  - `/api/diet/**`：营养师/膳食管理员（7）
-  - `/api/finance/**`：财务/收费员（8）
-  - `/api/assessor/**`：入住评估师/销售顾问（9）
-  - `/api/pharmacist/**`：药房/用药管理员（10）
-  - `/api/audit/**`：质量/审计/感控员（11，只读）
-  - `/api/volunteer/**`：志愿者/活动人员（12）
-  - `/api/ops/**`：运营中心接口，开放给系统管理员（1）、护士（4）、院长/运营主管（5）、前台/客服（6）、财务（8）、审计（11）、后勤/维修员（14）
-  - `/api/auth/me`、`/api/auth/logout`：任意已登录用户
-- 账号启用状态、角色和过期时间（`expire_time`）在每次请求时校验；非 GET 业务操作会自动写入 `operation_log` 供审计角色查看。
-- 常见业务错误使用 HTTP 400/401/403/404 并返回对应 `{code,msg}`。
+## 七、初始账号（演示/本地/线上初始化通用）
 
-### 主要接口分组
+| 角色 | 角色 ID | 账号 | 密码 | 说明 |
+| --- | --- | --- | --- | --- |
+| 系统管理员 | 1 | `admin` / `admin1` / `admin2` | 与账号相同 | `admin1/admin2` 启动时自动补充 |
+| 健康管家 | 2 | `wuwei`、`chenxiaoming`、`zhangxing`、`wangnianhua`、`wuyou` | 与账号相同 | 原 SQL 数据 |
+| 家属/监护人 | 3 | `family_liu`（刘茂元）、`family_sun`（孙瑞英） | `123456` | H5 家属端 |
+| 护士/护士长 | 4 | `nurse_li` | `123456` | 数据范围：一楼 |
+| 院长/运营主管 | 5 | `director` | `123456` | 看板 + 审批 |
+| 前台/客服 | 6 | `reception` | `123456` | 前台工作台 |
+| 营养师/膳食管理员 | 7 | `dietitian` | `123456` | 膳食管理 |
+| 财务/收费员 | 8 | `finance` | `123456` | 财务管理 |
+| 入住评估师/销售顾问 | 9 | `assessor` | `123456` | 评估工作台 |
+| 药房/用药管理员 | 10 | `pharmacist` | `123456` | 药房工作台 |
+| 质量/审计/感控员 | 11 | `auditor` | `123456` | 只读监督 + CSV 导出 |
+| 志愿者/活动人员 | 12 | `volunteer` | `123456` | 临时有效期账号（6 个月） |
+| 老人本人 | 13 | `elder_sun`（孙瑞英） | `123456` | 自助端仅查看/呼叫/评价 |
+| 后勤/维修员 | 14 | `maintenance` | `123456` | 运营中心床位运维、设备/应急 |
 
-| 前缀 | 说明 |
+> 员工不能自行注册；健康管家/家属等账号由管理员在“用户管理/基础数据维护”维护。**线上为演示环境默认密码，建议正式使用前修改。**
+
+---
+
+## 八、接口约定
+
+- 除 `POST /api/auth/login`、`GET /api/ping` 外，所有 `/api/**` 需请求头 `Authorization: Bearer <token>`
+- 统一响应：`{ "code": 200, "msg": "操作成功", "data": {} }`；业务错误使用 HTTP 400/401/403/404 并返回对应 `{code,msg}`
+- 角色路径前缀：
+
+| 前缀 | 允许角色 |
 | --- | --- |
-| `/api/auth` | 登录、当前用户信息、退出 |
-| `/api/admin/customers` | 客户查询/新增/修改/删除、客户护理信息、护理级别设置、购买护理项目等 |
-| `/api/admin/backdowns`、`/api/admin/outwards` | 退住/外出申请查询与审批 |
-| `/api/admin/beds/map`、`/api/admin/rooms`、`/api/admin/bed-details` | 床位示意图、房间与空闲床位、床位使用详情与调换 |
-| `/api/admin/nurse-levels`、`/api/admin/nurse-items` | 护理级别及项目配置、护理项目维护 |
-| `/api/admin/customer-nurse-items`、`/api/admin/nurse-records` | 护理项目续费/移除、护理记录查询与移除 |
-| `/api/admin/health-workers`、`/api/admin/unassigned-customers` | 健康管家服务对象设置 |
-| `/api/admin/users`、`/api/admin/roles` | 用户与角色维护 |
-| `/api/health/customers`、`/api/health/nurse-records` | 健康管家服务客户、日常护理与护理记录 |
-| `/api/health/outwards`、`/api/health/backdowns` | 健康管家外出申请/回院登记、退住申请 |
+| `/api/admin/**` | 1 系统管理员 |
+| `/api/health/**` | 2 健康管家 |
+| `/api/family/**` | 3 家属/监护人、13 老人本人 |
+| `/api/nurse/**` | 4 护士/护士长 |
+| `/api/director/**` | 5 院长/运营主管 |
+| `/api/reception/**` | 6 前台/客服 |
+| `/api/diet/**` | 7 营养师/膳食管理员 |
+| `/api/finance/**` | 8 财务/收费员 |
+| `/api/assessor/**` | 9 入住评估师/销售顾问 |
+| `/api/pharmacist/**` | 10 药房/用药管理员 |
+| `/api/audit/**` | 11 质量/审计/感控员（GET 为主） |
+| `/api/volunteer/**` | 12 志愿者/活动人员 |
+| `/api/ops/**` | 1、4、5、6、8、11、14 |
+| `/api/auth/me`、`/api/auth/logout`、`/api/ping` | 任意/公开 |
+
+- 主要接口分组：
+  - 基础：`/api/auth`、`/api/admin/**`、`/api/health/**`
+  - 三阶段角色：`/api/family/**`、`/api/nurse/**`、`/api/director/**`、`/api/reception/**`、`/api/diet/**`、`/api/finance/**`、`/api/assessor/**`、`/api/pharmacist/**`、`/api/audit/**`、`/api/volunteer/**`
+  - 四阶段运营中心 `/api/ops/**`：床位类型/房间/床位档案、故障报修/受理/维修/验收/报废/应急调换、清洁消毒/验收、隔离评估/解除、特批申请/审批、居住状态、保留床位、评估、风险标签、护理计划、护理任务、交接班、排班/员工选项、价目/试算、合同/续签、家属联系人/授权、知情同意、探视限制、通知、工单回访、设备/借还、个人物品/自带药、应急预案/演练/物资/事件、离线登记/同步、备份/恢复演练、`/alerts`、`/analytics`
 
 ---
 
-## 六、实现说明
+## 九、关键业务规则与实现说明
 
-1. **逻辑删除**：客户、床位详情、退住、外出、护理记录、用户使用 `is_deleted=1` 隐藏；护理级别、护理项目、客户护理项目使用 `is_deleted` 为 `null` 或 `0` 表示有效，删除时置为 `1`。
-2. **数据表拼写兼容**：`customernurseitem` 表客户列原脚本拼写为 `custormer_id`，实体 `CustomerNurseItem.customerId` 已通过 `@TableField("custormer_id")` 映射，数据库脚本未做破坏性修改。
-3. **年龄计算**：后端根据 `birthday` 与当前日期实时计算客户年龄，前端选择出生日期后即时显示。
-4. **审批与床位联动**：
-   - 退住审核通过且类型为正常退住(0)/死亡退住(1)：当前床位状态置为 `1`（空闲）；保留床位(2)不变。
-   - 外出审核通过：当前床位状态置为 `3`（外出）；健康管家登记回院后，已通过申请对应床位恢复为 `2`（有人）。
-5. **护理项目状态**：`到期/未到期` 根据到期日期与当天比较；`欠费/数量正常` 根据剩余数量是否 `<= 0` 判断。
-6. **前端菜单**：数据库菜单脚本中额外的“膳食管理/膳食日历”不属于本次需求规格说明书功能范围，前端未展示；其余按角色菜单动态渲染。
-7. **三阶段扩展实现**：新表与新字段由 `SchemaUpgrade` 启动时自动创建；第一阶段新增 `family_customer`、`family_request`、`visit_record`、`service_ticket`、`activity`、`activity_signup`、`nurse_event`、`finance_bill`、`finance_payment`、`finance_refund` 及护理记录审核字段、用户数据范围/有效期字段；第二、三阶段新增 `customer_lead`、`admission_assessment`、`medicine`、`medication_plan`、`medication_record`、`operation_log`，并补充角色、菜单与演示数据。
-8. **家属端形态**：家属端与长者自助端采用 H5 响应式页面，直接由 Spring Boot 在 `/` 下提供，不依赖微信开发者工具或微信 AppID；后续如需发布微信小程序，可直接沿用 `/api/family/**` 接口。
-9. **四阶段运营优化**：`SchemaUpgrade` 在原有 `yyzx` 库上幂等扩展床位服务状态、房间能力、居住状态/类型、隔离类型、外出类型、家属授权、工单回访、评估风险等字段，并新增 `bed_type`、`bed_fault`、`bed_fault_log`、`bed_status_log`、`bed_cleaning_record`、`special_approval`、`bed_hold`、`isolation_assessment`、`customer_care_tag`、`care_plan`、`care_task`、`shift_handover`、`staff_schedule`、`price_rule`、`contract`、`consent_form`、`visit_restriction`、`notification_record`、`device_asset`、`device_loan`、`personal_belonging`、`personal_medicine`、`emergency_plan`、`emergency_drill`、`emergency_supply`、`emergency_event`、`offline_record`、`backup_record` 等表。新增“运营中心”菜单（`/ops/center`），对管理员、护士、院长、前台、财务、审计、后勤维修开放；新增后勤/维修员角色（14，账号 `maintenance / 123456`）。
-10. **已通过测试**：后端对原有管理端、健康管家、三阶段角色以及四阶段运营优化接口均进行了脚本化验证（包括故障维修/验收/报废、占用床应急调换、退住/调换后待清洁拦截、负压/隔离房校验与特批、评估复评、护理任务逾期、合同续签、按天试算、家属授权、知情同意、探视限制拦截、设备借还、个人物品/自带药、应急预案/演练/物资、离线补录、备份恢复、预警分析与权限隔离等）；前端用无头浏览器完成了全部角色页面及运营中心各模块的渲染与主要弹窗冒烟测试，均无控制台错误与失败请求。
+1. **逻辑删除**：客户/床位详情/退住/外出/护理记录/用户用 `is_deleted=1` 隐藏；护理级别、护理项目、客户护理项目用 `is_deleted is null or 0` 表示有效，删除置 `1`。
+2. **数据表拼写兼容**：`customernurseitem.custormer_id` 历史拼写，由 `CustomerNurseItem.customerId` 上的 `@TableField("custormer_id")` 映射，不要直接改列名。
+3. **年龄**：后端根据 `birthday` 与当天日期实时计算，前端选择日期即时显示。
+4. **床位可用性与清洁拦截（重要）**：
+   - 床位可用 = `bed_status=1` 且 `service_status='NORMAL'` 且 `is_active=1`。
+   - 退住审批通过（正常/死亡）、删除客户、普通床位调换后，旧床进入 `CLEANING`（曾隔离客户退住/删除进入 `DISINFECTING` 终末消毒），并生成 `bed_cleaning_record` 待执行记录；必须在“运营中心 → 床位运维 → 清洁与终末消毒”完成（待执行→待验收→合格）后，床位才恢复 `NORMAL` 可用。
+   - 故障维修验收合格后也会进入待清洁流程，不能跳过清洁直接分配。
+   - 空闲床报修立即进入 `MAINTENANCE`；在用床报修进入 `FAULT_PENDING` 并生成护理异常事件与家属通知；应急调换后旧床保留故障状态，维修验收后进入清洁。
+5. **外出/回院**：管理员审核通过外出后床位 `bed_status=3`（外出），客户 `stay_status` 根据 `out_type` 更新为 `OUT/HOSPITAL`；健康管家登记实际回院后床位恢复 `2`，`stay_status` 恢复 `IN_RESIDENCE`。
+6. **隔离规则**：`AIRBORNE` 需要负压且容量 1 的房间（种子房间 1018 为负压隔离房）；`DROPLET/CONTACT/PROTECTIVE/MDRO/FEVER` 需要容量 1 的单人房（种子 1016、2016 为隔离单间）；房间能力不满足时接口返回 400，需先调床或提交 `ISOLATION` 特批并由院长审批通过后放行。
+7. **家属端/长者端**：同一 SPA 内 H5 页面 `/#/family/home`，角色 3 可办理支付/续费/意向/投诉，角色 13 被后端限制只能查看、呼叫（生成紧急服务工单）和评价；均只能访问 `family_customer` 绑定的老人。
+8. **账单/退款**：账单状态未支付/部分支付/已支付/已退款/已取消；退款申请由财务提交、院长审批通过后冲减 `paid_amount` 并更新状态；家属在线支付/续费自动写入已支付账单与支付记录（模拟在线支付，未接真实支付渠道）。
+9. **服务工单回访**：`service_ticket` 扩展 `satisfaction/follow_up_*`，运营中心可对投诉/工单回访；运营预警对超 24 小时未处理或紧急工单提醒。
+10. **操作日志**：`AuthInterceptor.afterCompletion` 对所有非 GET/OPTIONS 业务请求写入 `operation_log`（登录接口在拦截器之外，不记录登录）。
+11. **SchemaUpgrade 顺序**：启动时先 `createTables()` 再 `upgradeColumns()` 再 `seedRolesAndAccounts()/seedDemoData()`；所有操作幂等，兼容旧库升级。若新增表/字段/角色/菜单，请继续在 `SchemaUpgrade` 中以幂等方式追加，并同步更新 README。
+12. **前端静态资源**：构建产物已纳入 Git（`src/main/resources/static`）；`frontend/node_modules`、`target`、`.idea`、`.env`、`*.pem` 已忽略。
+13. **菜单说明**：数据库原始 `menu` 中额外存在“膳食管理/膳食日历”（原脚本历史数据）不在初始需求文本中，前端管理端侧边栏未展示这些旧路径；营养师角色使用 `/diet/manage` 独立页面。
+14. **数据范围**：`user.scope_type/scope_value` 目前用于护士角色楼层范围；其他角色一般为 `ALL` 或按绑定关系（家属/老人）过滤。健康管家服务关系仍由 `customer.user_id` 维护。
+15. **测试脚本**：开发期间的接口与无头浏览器测试为临时脚本，未纳入仓库；后续可补充正式自动化测试。
+
+---
+
+## 十、已完成验证记录
+
+- **后端接口**：分三批脚本验证全部通过
+  - 基础+三阶段：登录/权限隔离、入住/修改/删除、床位调换、退住/外出审批与联动、护理级别/项目/客户护理配置、服务关注续费/购买/移除、健康管家日常护理扣减、家属端查看/支付/续费/意向/呼叫、护士工作台与楼层范围/记录审核/异常事件、院长看板/审批、前台客户脱敏/探视/工单/活动、膳食偏好/菜品/日历、财务账单/收款/退款与院长审批、评估/线索/提醒、药房库存/计划/发药/特殊药品双人复核、审计日志/导出、志愿报名/签到/时长、老人端限制等
+  - 四阶段运营优化（P0–P3）：床位档案/房间能力、免费床故障维修→清洁→恢复、报废、在用床故障→应急调换→维修→清洁、隔离校验（单间/负压/特批）、退住/调换后待清洁拦截、评估复评/风险标签/护理计划/任务逾期/交接班/排班、合同续签/价目试算、家属授权/知情同意/探视限制拦截/工单回访、设备借还/个人物品/自带药/应急预案演练物资/应急事件/离线补录/备份恢复、预警与运营分析等
+- **前端页面**：使用无头 Chromium 对全部角色页面、运营中心 5 个模块（预警分析、床位运维、照护闭环、居住/合同/家属、设备/物资/应急）及主要弹窗完成冒烟与流程测试，无控制台错误、无失败请求
+- **线上验证**：`https://care.audience.ink/` 首页 200、静态资源 200、`/api/ping` 正常、admin 登录 200、`/api/ops/analytics` 200；`elderly-care.service`、`mysql`、`caddy` 均 active；原 `audience.ink` 仍 200
+
+---
+
+## 十一、下一个会话继续工作指引
+
+### 快速接手
+
+1. 先读本 README 的“交接摘要”“关键业务规则”“下一步建议”。
+2. 本地改动前先 `git pull`；线上部署目录与配置见 `deploy/README.md`；服务器密钥不在仓库中（本地 SSH 私钥需从原位置获取，勿提交）。
+3. 改动后标准发布顺序：
+
+```bash
+# 前端有改动时
+cd frontend && npm run build
+# 后端/前端构建，生成 jar
+cd .. && mvn -DskipTests package
+# 提交 GitHub
+git add -A && git commit -m "..." && git push
+# 上传并重启线上（使用本地 SSH 私钥与服务器 IP）
+scp -i <SSH私钥路径> target\elderly-care-center-1.0.0.jar root@<服务器IP>:/tmp/elderly-care-center.jar
+ssh -i <SSH私钥路径> root@<服务器IP> "cp /tmp/elderly-care-center.jar /srv/elderly-care/app.jar && chown elderly:elderly /srv/elderly-care/app.jar && systemctl restart elderly-care"
+```
+
+4. 发布后验证：`https://care.audience.ink/`、`/api/ping`、管理员登录；查看 `journalctl -u elderly-care -n 50 --no-pager` 是否有 `SchemaUpgrade ... 检查完成` 及无异常。
+
+### 建议的后续优化（尚未做）
+
+1. **安全**：修改线上默认管理员/演示账号密码；生产环境关闭或限制演示账号；将 `application.yml` 中本地默认密码改为纯环境变量占位。
+2. **数据库备份**：当前 `backup_record` 仅记录备份/恢复演练元数据，尚未真正自动 `mysqldump` 定时备份与异地保存，建议增加 cron 备份脚本与恢复验证。
+3. **支付渠道**：家属端支付/续费为模拟在线支付，可接入微信/支付宝并增加支付回调、对账、发票下载。
+4. **微信小程序（可选）**：当前家属/老人端为 H5，可直接复用 `/api/family/**`；若要做原生小程序需引入 AppID 与微信开发者工具并处理登录态。
+5. **文件上传**：头像、故障照片、合同/知情同意附件目前主要是路径/文本字段，可增加对象存储上传与预览。
+6. **消息通知**：当前通知仅写入 `notification_record` 并在家属端展示，可扩展短信/微信模板消息/站内未读红点。
+7. **自动化测试与 CI**：将接口回归与前端冒烟脚本正式纳入仓库并配置 GitHub Actions；可补充 Flyway/Liquibase 取代/辅助手工幂等 `SchemaUpgrade`。
+8. **功能细节**：合同/账单 Excel/PDF 导出、护理任务模板自动生成、隔离房占用与终末消毒看板增强、物联网设备接入（离床/呼叫器/电动床状态）、预警预测模型等。
+9. **代码维护**：`OpsCenter` 相关页面与 Service 较集中，如继续扩展可按子域拆分组件；`BedService` 中存在用于读取床位类型名称的字段注入 JdbcTemplate，可重构为构造器注入或 Mapper 查询。
+
+---
+
+## 十二、许可与说明
+
+本项目为课程/实训项目，需求文档归东软睿道教育信息技术有限公司所有；代码仅用于学习与演示。线上演示环境包含初始化演示数据，请勿录入真实老人敏感信息。

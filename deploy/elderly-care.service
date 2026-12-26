@@ -1,0 +1,19 @@
+[Unit]
+Description=Neusoft Elderly Care Center Backend (care.audience.ink)
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=simple
+User=elderly
+Group=elderly
+WorkingDirectory=/srv/elderly-care
+# /srv/elderly-care/.env 仅在服务器上维护，权限 600，包含数据库账号密码与 JWT 密钥，不提交到 Git
+EnvironmentFile=/srv/elderly-care/.env
+ExecStart=/usr/bin/java -Xms256m -Xmx512m -Dfile.encoding=UTF-8 -jar /srv/elderly-care/app.jar
+Restart=on-failure
+RestartSec=5
+SuccessExitStatus=143
+
+[Install]
+WantedBy=multi-user.target

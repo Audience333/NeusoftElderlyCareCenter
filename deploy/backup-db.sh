@@ -33,8 +33,8 @@ SIZE="$(stat -c '%s' "$OUT")"
 
 # 写入系统备份台账（若 backup_record 表存在则记录；失败不影响备份文件本身）
 MYSQL_PWD="$DB_PASS" mysql -h "$DB_HOST" -u"$DB_USER" "$DB_NAME" 2>/dev/null <<SQL || true
-INSERT INTO backup_record (backup_type, file_path, size_mb, status, operator_name, remark)
-SELECT 'AUTO_DAILY', '$OUT', ROUND($SIZE / 1024 / 1024, 2), '成功', 'backup-db.sh', '定时备份 ${DB_NAME}@${STAMP}'
+INSERT INTO backup_record (backup_type, operator_name, status, remark)
+SELECT 'AUTO_DAILY', 'backup-db.sh', '成功', '定时备份 ${DB_NAME}@${STAMP} -> ${OUT} (${SIZE} bytes)'
 FROM DUAL WHERE EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'backup_record');
 SQL
 

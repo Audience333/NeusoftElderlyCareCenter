@@ -31,6 +31,7 @@ public class User {
     private String scopeType;
     private String scopeValue;
     private LocalDateTime expireTime;
+    private String portalFlags;
 
     @TableField(exist = false)
     private String roleName;

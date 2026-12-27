@@ -125,6 +125,7 @@
           <el-table-column prop="relation" label="关系" width="70" align="center"><template #default="{ row }">{{ row.relation || '-' }}</template></el-table-column>
           <el-table-column prop="signTime" label="签署时间" width="150" align="center"><template #default="{ row }">{{ row.signTime || '-' }}</template></el-table-column>
           <el-table-column label="状态" width="80" align="center"><template #default="{ row }"><el-tag :type="row.status === '已签署' ? 'success' : row.status === '已作废' ? 'info' : 'warning'" size="small">{{ row.status }}</el-tag></template></el-table-column>
+          <el-table-column label="签署文件" width="90" align="center"><template #default="{ row }"><a v-if="row.fileUrl" :href="row.fileUrl" target="_blank" rel="noopener" style="color:#409eff">查看附件</a><span v-else>-</span></template></el-table-column>
           <el-table-column label="操作" width="80" align="center"><template #default="{ row }"><el-button link type="primary" @click="openConsentEdit(row)">编辑</el-button></template></el-table-column>
           <template #empty><el-empty description="暂无知情同意书" :image-size="60" /></template>
         </el-table>
@@ -277,6 +278,15 @@
         <el-form-item label="状态"><el-radio-group v-model="consentForm.status"><el-radio value="待签署">待签署</el-radio><el-radio value="已签署">已签署</el-radio><el-radio value="已作废">已作废</el-radio></el-radio-group></el-form-item>
         <el-form-item label="签署人"><el-input v-model.trim="consentForm.signedBy" maxlength="50" /></el-form-item>
         <el-form-item label="与老人关系"><el-input v-model.trim="consentForm.relation" maxlength="30" /></el-form-item>
+        <el-form-item label="签署文件">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <el-upload :show-file-list="false" :http-request="uploadConsentFile" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx" :disabled="uploading">
+              <el-button size="small" :loading="uploading">上传签署文件</el-button>
+            </el-upload>
+            <a v-if="consentForm.fileUrl" :href="consentForm.fileUrl" target="_blank" rel="noopener" style="color:#409eff">已上传：查看附件</a>
+            <span v-else class="form-tip">状态为“已签署”时必须上传签署文件（pdf/jpg/png/doc/docx，≤10MB）</span>
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer><div class="dialog-footer"><el-button @click="consentVisible = false">取消</el-button><el-button type="primary" :loading="saving" @click="submitConsent">保存</el-button></div></template>
     </el-dialog>
@@ -306,7 +316,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Plus, Refresh } from '@element-plus/icons-vue'
-import { get, post, put } from '../../api/request'
+import request, { get, post, put } from '../../api/request'
 import { cleanParams, todayStr } from '../../utils/format'
 
 const loading = ref(false); const saving = ref(false)
@@ -389,11 +399,26 @@ const submitContactEdit = async () => {
 }
 const consents = ref([]); const consentQuery = reactive({ status: '' })
 const loadConsents = async () => { try { consents.value = await get('/ops/consents', cleanParams(consentQuery)) } catch (e) { /* ignore */ } }
-const consentVisible = ref(false); const consentForm = reactive({ id: null, customerId: null, consentType: '入住知情同意', title: '', content: '', status: '待签署', signedBy: '', relation: '' })
-const openConsentAdd = () => { Object.assign(consentForm, { id: null, customerId: null, consentType: '入住知情同意', title: '', content: '', status: '待签署', signedBy: '', relation: '' }); consentVisible.value = true }
-const openConsentEdit = (row) => { Object.assign(consentForm, { id: row.id, customerId: row.customerId, consentType: row.consentType, title: row.title, content: row.content || '', status: row.status, signedBy: row.signedBy || '', relation: row.relation || '' }); consentVisible.value = true }
+const consentVisible = ref(false); const uploading = ref(false)
+const consentForm = reactive({ id: null, customerId: null, consentType: '入住知情同意', title: '', content: '', status: '待签署', signedBy: '', relation: '', fileUrl: '' })
+const openConsentAdd = () => { Object.assign(consentForm, { id: null, customerId: null, consentType: '入住知情同意', title: '', content: '', status: '待签署', signedBy: '', relation: '', fileUrl: '' }); consentVisible.value = true }
+const openConsentEdit = (row) => { Object.assign(consentForm, { id: row.id, customerId: row.customerId, consentType: row.consentType, title: row.title, content: row.content || '', status: row.status, signedBy: row.signedBy || '', relation: row.relation || '', fileUrl: row.fileUrl || '' }); consentVisible.value = true }
+// 上传签署文件：POST /api/ops/files（multipart）→ 返回 /uploads/xxx，保存时随同意书提交 fileUrl
+const uploadConsentFile = async (opt) => {
+  uploading.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', opt.file)
+    fd.append('bizType', 'CONSENT')
+    const res = await request.post('/ops/files', fd)
+    consentForm.fileUrl = res.data.url
+    ElMessage.success('签署文件上传成功')
+  } catch (e) { /* 错误提示由请求拦截器统一处理 */ } finally { uploading.value = false }
+}
 const submitConsent = async () => {
   if (!consentForm.customerId || !consentForm.title) { ElMessage.warning('请选择客户并填写标题'); return }
+  if (consentForm.status === '已签署' && !consentForm.fileUrl) { ElMessage.warning('状态为“已签署”时必须先上传签署文件'); return }
+  if (consentForm.status === '已签署' && !consentForm.signedBy) { ElMessage.warning('请填写签署人'); return }
   saving.value = true
   try { await post('/ops/consents', { ...consentForm }); ElMessage.success('知情同意书保存成功'); consentVisible.value = false; loadConsents() } catch (e) { /* ignore */ } finally { saving.value = false }
 }

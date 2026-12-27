@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily MySQL backup for Neusoft Elderly Care Center (yyzx)
+After=network.target mysql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/elderly-care-backup-db.sh
+Nice=10
+IOSchedulingClass=idle

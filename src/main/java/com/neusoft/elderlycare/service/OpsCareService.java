@@ -440,7 +440,7 @@ public class OpsCareService {
         List<Object> args = new ArrayList<>();
         StringBuilder sql = new StringBuilder(
                 "SELECT cf.id, cf.customer_id AS customerId, c.customer_name AS customerName, cf.consent_type AS consentType, cf.title, cf.content, " +
-                        "cf.signed_by AS signedBy, cf.relation, cf.sign_time AS signTime, cf.status, cf.remark, cf.create_time AS createTime " +
+                        "cf.signed_by AS signedBy, cf.relation, cf.sign_time AS signTime, cf.status, cf.remark, cf.create_time AS createTime, cf.file_url AS fileUrl " +
                         "FROM consent_form cf JOIN customer c ON c.id = cf.customer_id WHERE c.is_deleted = 0 ");
         if (StringUtils.hasText(customerName)) { sql.append(" AND c.customer_name LIKE ? "); args.add("%" + customerName.trim() + "%"); }
         if (StringUtils.hasText(status)) { sql.append(" AND cf.status = ? "); args.add(status.trim()); }
@@ -456,14 +456,23 @@ public class OpsCareService {
         if (customerId == null || !StringUtils.hasText(type) || !StringUtils.hasText(title)) throw new BusinessException(400, "请填写客户、知情同意类型和标题");
         String status = StringUtils.hasText(text(body.get("status"))) ? text(body.get("status")) : "待签署";
         String signedBy = text(body.get("signedBy"));
-        if ("已签署".equals(status) && !StringUtils.hasText(signedBy)) throw new BusinessException(400, "签署人不能为空");
+        String fileUrl = text(body.get("fileUrl"));
+        if ("已签署".equals(status)) {
+            if (!StringUtils.hasText(signedBy)) throw new BusinessException(400, "签署人不能为空");
+            // 已签署必须有已上传的签署文件（先调用 POST /api/ops/files 上传附件取得 url）
+            if (!StringUtils.hasText(fileUrl)) throw new BusinessException(400, "已签署的知情同意书必须上传签署文件，请先上传附件");
+            if (!fileUrl.startsWith("/uploads/")) throw new BusinessException(400, "签署文件地址不合法，请通过附件上传接口获取");
+        }
         if (id != null) {
-            jdbc.update("UPDATE consent_form SET customer_id=?, consent_type=?, title=?, content=?, signed_by=?, relation=?, sign_time=?, status=?, remark=? WHERE id=?",
-                    customerId, type, title, text(body.get("content")), signedBy, text(body.get("relation")), parseDateTime(body.get("signTime")), status, text(body.get("remark")), id);
+            jdbc.update("UPDATE consent_form SET customer_id=?, consent_type=?, title=?, content=?, signed_by=?, relation=?, sign_time=?, status=?, remark=?, file_url=? WHERE id=?",
+                    customerId, type, title, text(body.get("content")), signedBy, text(body.get("relation")), parseDateTime(body.get("signTime")), status, text(body.get("remark")), fileUrl, id);
         } else {
-            jdbc.update("INSERT INTO consent_form(customer_id, consent_type, title, content, signed_by, relation, sign_time, status, remark, create_by) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            String consentCols = "customer_id, consent_type, title, content, signed_by, relation, sign_time, status, remark, create_by, file_url";
+            String consentMarks = String.join(",", java.util.Collections.nCopies(11, "?"));
+            jdbc.update("INSERT INTO consent_form(" + consentCols + ") VALUES(" + consentMarks + ")",
                     customerId, type, title, text(body.get("content")), signedBy, text(body.get("relation")),
-                    "已签署".equals(status) && body.get("signTime") == null ? LocalDate.now().atTime(0, 0) : parseDateTime(body.get("signTime")), status, text(body.get("remark")), UserContext.require().getId());
+                    "已签署".equals(status) && body.get("signTime") == null ? LocalDate.now().atTime(0, 0) : parseDateTime(body.get("signTime")),
+                    status, text(body.get("remark")), UserContext.require().getId(), fileUrl);
             id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
         }
         final int savedId = id;

@@ -11,4 +11,6 @@ public class UserRequest {
     private String email;
     private String phoneNumber;
     private Integer roleId;
+    /** 门户功能位（仅角色 3/13 有效）：view,pay,renew,request,ticket,call,evaluate */
+    private String portalFlags;
 }

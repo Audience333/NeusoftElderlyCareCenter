@@ -58,6 +58,16 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- Flyway：V3+ 版本化 DDL 迁移（由 FlywayUpgrade 在 DataUpgradeV2 之后执行，存量库以版本 2 为基线） -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-mysql</artifactId>
+        </dependency>
+
         <!-- Lombok -->
         <dependency>
             <groupId>org.projectlombok</groupId>
@@ -87,6 +97,18 @@
                             <version>${lombok.version}</version>
                         </path>
                     </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- *IT 集成冒烟测试默认因未设置 YYZX_IT 而跳过，CI 中设置 YYZX_IT=true 后随 mvn test 一并执行 -->
+                    <includes>
+                        <include>**/*Test.java</include>
+                        <include>**/*IT.java</include>
+                    </includes>
                 </configuration>
             </plugin>
 

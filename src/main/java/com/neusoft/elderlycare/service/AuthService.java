@@ -136,6 +136,10 @@ public class AuthService {
         result.put("user", user);
         result.put("roleName", roleName);
         result.put("menus", buildMenus(user.getRoleId()));
+        String flags = user.getPortalFlags();
+        boolean portal = Integer.valueOf(3).equals(user.getRoleId()) || Integer.valueOf(13).equals(user.getRoleId());
+        if (portal && (flags == null || flags.isBlank())) flags = UserService.defaultFlags(user.getRoleId());
+        result.put("portalFlags", portal && flags != null && !flags.isBlank() ? java.util.List.of(flags.split(",")) : java.util.List.of());
         try {
             Integer flag = jdbc.queryForObject("SELECT must_change_password FROM `user` WHERE id = ?", Integer.class, user.getId());
             result.put("mustChangePassword", flag != null && flag == 1);

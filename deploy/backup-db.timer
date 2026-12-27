@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily backup timer for yyzx database
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=backup-db.service
+
+[Install]
+WantedBy=timers.target

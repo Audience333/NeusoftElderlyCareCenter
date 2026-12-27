@@ -114,8 +114,8 @@ public class UserService {
         user.setUpdateBy(operator == null ? 0 : operator);
         user.setIsDeleted(0);
         userMapper.insert(user);
-        jdbc.update("UPDATE `user` SET must_change_password = ?, account_type = ? WHERE id = ?", defaultPwd ? 1 : 0,
-                accountType(role.getId()), user.getId());
+        jdbc.update("UPDATE `user` SET must_change_password = ?, account_type = ?, portal_flags = ? WHERE id = ?", defaultPwd ? 1 : 0,
+                accountType(role.getId()), StringUtils.hasText(req.getPortalFlags()) ? cleanFlags(req.getPortalFlags()) : defaultFlags(role.getId()), user.getId());
         user.setPassword(null);
         user.setRoleName(role.getName());
         return user;
@@ -173,8 +173,13 @@ public class UserService {
                 }
                 existing.setRoleId(newRole.getId());
                 role = newRole;
-                jdbc.update("UPDATE `user` SET account_type = ? WHERE id = ?", accountType(newRole.getId()), id);
+                jdbc.update("UPDATE `user` SET account_type = ?, portal_flags = ? WHERE id = ?", accountType(newRole.getId()),
+                        defaultFlags(newRole.getId()), id);
             }
+        }
+        if (req.getPortalFlags() != null) {
+            jdbc.update("UPDATE `user` SET portal_flags = ? WHERE id = ?",
+                    StringUtils.hasText(req.getPortalFlags()) ? cleanFlags(req.getPortalFlags()) : defaultFlags(role == null ? null : role.getId()), id);
         }
         existing.setUpdateTime(LocalDate.now());
         existing.setUpdateBy(operator == null ? 0 : operator);
@@ -228,6 +233,25 @@ public class UserService {
         if (Integer.valueOf(3).equals(roleId)) return "GUARDIAN";
         if (Integer.valueOf(13).equals(roleId)) return "ELDER";
         return "STAFF";
+    }
+
+    /** 门户账号默认功能位：家属/监护人全量，老人本人仅查看/呼叫/评价；员工为空 */
+    public static String defaultFlags(Integer roleId) {
+        if (Integer.valueOf(3).equals(roleId)) return "view,pay,renew,request,ticket,call,evaluate";
+        if (Integer.valueOf(13).equals(roleId)) return "view,call,evaluate";
+        return null;
+    }
+
+    /** 只保留白名单内的功能位并去重 */
+    public static String cleanFlags(String raw) {
+        java.util.Set<String> allowed = new java.util.LinkedHashSet<>(java.util.List.of("view", "pay", "renew", "request", "ticket", "call", "evaluate"));
+        java.util.LinkedHashSet<String> keep = new java.util.LinkedHashSet<>();
+        for (String part : raw.split(",")) {
+            String p = part.trim().toLowerCase();
+            if (allowed.contains(p)) keep.add(p);
+        }
+        if (keep.isEmpty()) keep.add("view");
+        return String.join(",", keep);
     }
 
     private Role validateRole(Integer roleId) {

@@ -7,6 +7,11 @@
           <el-radio-button :value="0">自理老人</el-radio-button>
           <el-radio-button :value="1">护理老人</el-radio-button>
         </el-radio-group>
+        <el-select v-model="query.scope" style="width: 130px" @change="load">
+          <el-option label="在住客户" value="active" />
+          <el-option label="已退住档案" value="discharged" />
+          <el-option label="全部档案" value="all" />
+        </el-select>
         <el-button type="primary" :icon="Search" @click="load">查询</el-button>
         <el-button :icon="RefreshLeft" @click="reset">重置</el-button>
         <div style="flex: 1"></div>
@@ -213,12 +218,12 @@ import { cleanParams, dateToStr, genderText, todayStr } from '../utils/format'
 
 const loading = ref(false)
 const list = ref([])
-const query = reactive({ name: '', type: 0 })
+const query = reactive({ name: '', type: 0, scope: 'active' })
 
 const load = async () => {
   loading.value = true
   try {
-    list.value = await get('/admin/customers', cleanParams({ name: query.name, type: query.type }))
+    list.value = await get('/admin/customers', cleanParams({ name: query.name, type: query.type, scope: query.scope }))
   } catch (e) {
     // ignore
   } finally {
@@ -228,6 +233,7 @@ const load = async () => {
 const reset = () => {
   query.name = ''
   query.type = 0
+  query.scope = 'active'
   load()
 }
 

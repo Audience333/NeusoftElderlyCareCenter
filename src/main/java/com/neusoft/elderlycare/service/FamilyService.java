@@ -58,6 +58,19 @@ public class FamilyService {
         }
     }
 
+    /** 门户功能位校验（角色 3 家属/监护人、角色 13 老人本人；功能位由管理员在用户管理中配置，默认家属全量、老人仅 view/call/evaluate） */
+    private void ensurePortalFlag(Integer userId, String flag) {
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT role_id, portal_flags FROM `user` WHERE id = ?", userId);
+        if (rows.isEmpty()) throw new BusinessException(401, "账号不存在");
+        int roleId = ((Number) rows.get(0).get("role_id")).intValue();
+        if (roleId != 3 && roleId != 13) throw new BusinessException(403, "仅家属/老人门户账号可使用该功能");
+        String flags = rows.get(0).get("portal_flags") == null ? null : String.valueOf(rows.get(0).get("portal_flags"));
+        if (flags == null || flags.isBlank()) flags = com.neusoft.elderlycare.service.UserService.defaultFlags(roleId);
+        if (!List.of(flags.split(",")).contains(flag)) {
+            throw new BusinessException(403, "当前门户账号未开通该功能（" + flag + "），请联系管理员在用户管理中调整门户功能位");
+        }
+    }
+
     public List<Map<String, Object>> boundCustomers(Integer userId) {
         List<Map<String, Object>> links = RowUtil.normalize(jdbc.queryForList(
                 "SELECT fc.customer_id AS customerId, fc.relation AS relation, c.customer_name AS customerName " +
@@ -137,7 +150,7 @@ public class FamilyService {
 
     @Transactional
     public Map<String, Object> payBill(Integer userId, Integer billId) {
-        ensureNotElder();
+        ensurePortalFlag(userId, "pay");
         if (billId == null) {
             throw new BusinessException(400, "账单ID不能为空");
         }
@@ -173,7 +186,7 @@ public class FamilyService {
 
     @Transactional
     public Map<String, Object> renewItem(Integer userId, Integer customerNurseItemId, RenewRequest req) {
-        ensureNotElder();
+        ensurePortalFlag(userId, "renew");
         CustomerNurseItem item = customerNurseItemMapper.selectById(customerNurseItemId);
         if (item == null || (item.getIsDeleted() != null && item.getIsDeleted() != 0)) {
             throw new BusinessException(404, "护理项目不存在或已移除");
@@ -238,7 +251,7 @@ public class FamilyService {
     }
 
     public Map<String, Object> submitRequest(Integer userId, Map<String, Object> body) {
-        ensureNotElder();
+        ensurePortalFlag(userId, "request");
         Integer customerId = toInt(body.get("customerId"));
         resolveCustomerId(userId, customerId);
         String type = toStr(body.get("requestType"));
@@ -262,11 +275,9 @@ public class FamilyService {
     public Map<String, Object> submitTicket(Integer userId, Map<String, Object> body) {
         Integer customerId = toInt(body.get("customerId"));
         resolveCustomerId(userId, customerId);
-        UserContext.LoginUser login = UserContext.require();
         String reqType = toStr(body.get("type"));
-        if (Integer.valueOf(13).equals(login.getRoleId()) && !"呼叫".equals(reqType) && !"评价".equals(reqType)) {
-            throw new BusinessException(403, "长者自助账号仅支持查看信息、一键呼叫和评价，其他服务单请由家属提交");
-        }
+        // 呼叫/评价走 call/evaluate 功能位，其余服务单（投诉/建议/工单）走 ticket 功能位
+        ensurePortalFlag(userId, "呼叫".equals(reqType) ? "call" : ("评价".equals(reqType) ? "evaluate" : "ticket"));
         String type = reqType;
         if (!StringUtils.hasText(type)) {
             type = "建议";

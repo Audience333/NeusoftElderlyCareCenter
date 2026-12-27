@@ -74,7 +74,7 @@ public class CustomerService {
         qw.eq("is_deleted", 0);
         String sc = StringUtils.hasText(scope) ? scope.trim() : "active";
         if ("active".equals(sc)) {
-            qw.inSql("id", "SELECT customer_id FROM stay WHERE status IN ('RESERVED','IN_RESIDENCE','OUT','HOSPITAL')");
+            qw.inSql("id", "SELECT customer_id FROM stay WHERE status IN ('IN_RESIDENCE','OUT','HOSPITAL')");
         } else if ("discharged".equals(sc)) {
             qw.inSql("id", "SELECT customer_id FROM stay WHERE status IN ('DISCHARGED','DEAD')");
         } else if (!"all".equals(sc)) {

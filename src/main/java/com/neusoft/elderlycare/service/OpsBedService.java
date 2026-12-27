@@ -23,10 +23,14 @@ public class OpsBedService {
 
     private final JdbcTemplate jdbc;
     private final BedOpsService bedOpsService;
+    private final StayService stayService;
+    private final BedStateService bedStateService;
 
-    public OpsBedService(JdbcTemplate jdbc, BedOpsService bedOpsService) {
+    public OpsBedService(JdbcTemplate jdbc, BedOpsService bedOpsService, StayService stayService, BedStateService bedStateService) {
         this.jdbc = jdbc;
         this.bedOpsService = bedOpsService;
+        this.stayService = stayService;
+        this.bedStateService = bedStateService;
     }
 
     // ===================== 房间/床位档案 =====================
@@ -152,7 +156,12 @@ public class OpsBedService {
         if (!StringUtils.hasText(part) || !StringUtils.hasText(desc)) throw new BusinessException(400, "请填写故障部位和故障描述");
         String severity = StringUtils.hasText(text(body.get("severity"))) ? text(body.get("severity")) : "一般";
         if (!List.of("一般", "重要", "紧急").contains(severity)) throw new BusinessException(400, "故障等级不正确");
-        List<Map<String, Object>> occupants = jdbc.queryForList("SELECT id, customer_name AS customerName, isolation_type AS isolationType FROM customer WHERE bed_id = ? AND is_deleted = 0 LIMIT 1", bedId);
+        Integer openFaults = jdbc.queryForObject("SELECT COUNT(*) FROM bed_fault WHERE bed_id = ? AND is_deleted = 0 AND status NOT IN ('已完成','已报废')", Integer.class, bedId);
+        if (openFaults != null && openFaults > 0) throw new BusinessException(400, "该床位已有未闭环的故障单，请先处理后再报修");
+        // 当前住客以床位当前占用周期为准（已退住客户的旧 bed_id 不再被误认为住客）
+        List<Map<String, Object>> occupants = jdbc.queryForList(
+                "SELECT c.id, c.customer_name AS customerName, c.isolation_type AS isolationType FROM bed b JOIN stay s ON s.id = b.current_stay_id "
+                        + "JOIN customer c ON c.id = s.customer_id WHERE b.id = ? AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL') AND c.is_deleted = 0 LIMIT 1", bedId);
         Map<String, Object> occupant = occupants.isEmpty() ? null : occupants.get(0);
         UserContext.LoginUser user = UserContext.require();
         jdbc.update("INSERT INTO bed_fault(bed_id, room_no, customer_id, fault_part, severity, description, status, reporter_id, reporter_name) VALUES(?,?,?,?,?,?, '待受理', ?, ?)",
@@ -176,8 +185,10 @@ public class OpsBedService {
     public Map<String, Object> acceptFault(Integer id, Map<String, Object> body) {
         Map<String, Object> fault = findFault(id);
         if (!List.of("待受理", "已受理").contains(String.valueOf(fault.get("status")))) throw new BusinessException(400, "该故障单当前状态不可受理");
-        String repairer = StringUtils.hasText(text(body.get("repairerName"))) ? text(body.get("repairerName")) : UserContext.require().getNickname();
-        jdbc.update("UPDATE bed_fault SET status = '维修中', repairer_name = ?, repair_start_time = NOW() WHERE id = ?", repairer, id);
+        UserContext.LoginUser repairUser = UserContext.require();
+        String repairer = StringUtils.hasText(text(body.get("repairerName"))) ? text(body.get("repairerName")) : repairUser.getNickname();
+        jdbc.update("UPDATE bed_fault SET status = '维修中', repairer_name = ?, repairer_id = COALESCE(repairer_id, ?), repair_start_time = NOW() WHERE id = ?",
+                repairer, repairUser.getId(), id);
         faultLog(id, "开始维修", "维修人：" + repairer);
         return findFault(id);
     }
@@ -188,8 +199,10 @@ public class OpsBedService {
         String result = text(body.get("repairResult"));
         if (!StringUtils.hasText(result)) result = "已维修完成";
         BigDecimal cost = parseDecimal(body.get("cost"));
-        jdbc.update("UPDATE bed_fault SET status = '待验收', repair_result = ?, cost = ?, repair_finish_time = NOW(), repairer_name = COALESCE(repairer_name, ?) WHERE id = ?",
-                result, cost, UserContext.require().getNickname(), id);
+        if (body.get("cost") != null && cost.compareTo(BigDecimal.ZERO) < 0) throw new BusinessException(400, "维修费用不能为负数");
+        UserContext.LoginUser repairUser = UserContext.require();
+        jdbc.update("UPDATE bed_fault SET status = '待验收', repair_result = ?, cost = ?, repair_finish_time = NOW(), repairer_name = COALESCE(repairer_name, ?), repairer_id = COALESCE(repairer_id, ?) WHERE id = ?",
+                result, cost, repairUser.getNickname(), repairUser.getId(), id);
         faultLog(id, "维修完成", result);
         return findFault(id);
     }
@@ -198,6 +211,12 @@ public class OpsBedService {
     public Map<String, Object> acceptRepair(Integer id, Map<String, Object> body) {
         Map<String, Object> fault = findFault(id);
         if (!"待验收".equals(String.valueOf(fault.get("status")))) throw new BusinessException(400, "只有待验收的故障单可以验收");
+        UserContext.LoginUser acceptor = UserContext.require();
+        List<Map<String, Object>> faultRow = jdbc.queryForList("SELECT repairer_id FROM bed_fault WHERE id = ?", id);
+        if (!faultRow.isEmpty() && faultRow.get(0).get("repairer_id") != null
+                && ((Number) faultRow.get(0).get("repairer_id")).intValue() == acceptor.getId()) {
+            throw new BusinessException(403, "维修人与验收人不能为同一人，请由护士长/质控/院长等另一账号验收");
+        }
         String result = text(body.get("acceptanceResult"));
         String remark = text(body.get("remark"));
         UserContext.LoginUser user = UserContext.require();
@@ -251,43 +270,33 @@ public class OpsBedService {
         if (customerId == null) throw new BusinessException(400, "该故障床当前无人居住，无需转移");
         Integer newBedId = toInt(body.get("newBedId"));
         if (newBedId == null) throw new BusinessException(400, "请选择新床位");
-        List<Map<String, Object>> custRows = jdbc.queryForList("SELECT * FROM customer WHERE id = ? AND is_deleted = 0", customerId);
-        if (custRows.isEmpty()) throw new BusinessException(404, "客户不存在或已退住");
-        Map<String, Object> customer = custRows.get(0);
-        Integer oldBedId = ((Number) fault.get("bedId")).intValue();
-        if (!oldBedId.equals(((Number) customer.get("bed_id")).intValue())) {
-            throw new BusinessException(400, "客户当前床位已发生变化，请刷新后重试");
-        }
-        List<Map<String, Object>> newBedRows = jdbc.queryForList(
-                "SELECT b.*, r.capacity, r.has_negative_pressure, r.room_type FROM bed b LEFT JOIN room r ON r.room_no = b.room_no WHERE b.id = ?", newBedId);
-        if (newBedRows.isEmpty()) throw new BusinessException(404, "新床位不存在");
-        Map<String, Object> newBed = newBedRows.get(0);
-        boolean available = Integer.valueOf(1).equals(((Number) newBed.get("bed_status")).intValue())
-                && "NORMAL".equals(String.valueOf(newBed.get("service_status")))
-                && (newBed.get("is_active") == null || ((Number) newBed.get("is_active")).intValue() == 1);
-        if (!available) throw new BusinessException(400, "新床位当前不可用（占用、维修、待消毒或停用）");
+        Map<String, Object> stay = stayService.requireInHouse(customerId);
+        Long stayId = ((Number) stay.get("id")).longValue();
+        Integer oldBedId = stay.get("current_bed_id") == null ? null : ((Number) stay.get("current_bed_id")).intValue();
+        if (!((Number) fault.get("bedId")).equals(oldBedId)) throw new BusinessException(400, "客户当前床位已发生变化，请刷新后重试");
+        if (java.util.Objects.equals(oldBedId, newBedId)) throw new BusinessException(400, "新床位不能与原床位相同");
+        Map<String, Object> customer = jdbc.queryForMap("SELECT * FROM customer WHERE id = ?", customerId);
+        Integer sex = customer.get("customer_sex") == null ? null : ((Number) customer.get("customer_sex")).intValue();
+        bedStateService.assertAssignable(newBedId, sex);
         String isolationType = customer.get("isolation_type") == null ? null : String.valueOf(customer.get("isolation_type"));
-        if (StringUtils.hasText(isolationType) && !roomMatchesIsolation(newBed, isolationType)) {
-            throw new BusinessException(400, "新床位/房间不满足当前隔离要求（空气隔离需负压单人房，其他隔离需单人房）");
+        if (StringUtils.hasText(isolationType)) {
+            List<Map<String, Object>> newBedRows = jdbc.queryForList("SELECT r.capacity, r.has_negative_pressure FROM bed b JOIN room r ON r.room_no = b.room_no WHERE b.id = ?", newBedId);
+            if (newBedRows.isEmpty() || !roomMatchesIsolation(newBedRows.get(0), isolationType)) {
+                throw new BusinessException(400, "新床位/房间不满足当前隔离要求（空气隔离需负压单人房，其他隔离需单人房）");
+            }
         }
         UserContext.LoginUser user = UserContext.require();
-        String oldStatus = "bed_status=" + jdbc.queryForObject("SELECT bed_status FROM bed WHERE id = ?", Integer.class, oldBedId) + ",service_status=" + jdbc.queryForObject("SELECT service_status FROM bed WHERE id = ?", String.class, oldBedId);
-        jdbc.update("UPDATE beddetails SET is_deleted = 1, end_date = CURDATE() WHERE customer_id = ? AND (is_deleted IS NULL OR is_deleted = 0)", customerId);
-        String building = customer.get("building_no") == null ? "606" : String.valueOf(customer.get("building_no"));
-        jdbc.update("INSERT INTO beddetails(start_date, end_date, bed_details, customer_id, bed_id, is_deleted) VALUES(CURDATE(), ?, ?, ?, ?, 0)",
-                customer.get("expiration_date"), building + "#" + newBed.get("bed_no"), customerId, newBedId);
-        jdbc.update("UPDATE bed SET bed_status = 1, service_status = 'FAULT_PENDING' WHERE id = ?", oldBedId);
-        jdbc.update("UPDATE bed SET bed_status = 2 WHERE id = ?", newBedId);
-        jdbc.update("UPDATE customer SET bed_id = ?, room_no = ?, building_no = ? WHERE id = ?", newBedId, String.valueOf(newBed.get("room_no")), building, customerId);
-        bedOpsService.logBedStatus(oldBedId, oldStatus, "bed_status=1,service_status=FAULT_PENDING", "床位故障应急调换释放故障床");
-        bedOpsService.logBedStatus(newBedId, "bed_status=1,service_status=NORMAL", "bed_status=2,service_status=NORMAL", "床位故障应急调入");
-        jdbc.update("UPDATE bed_fault SET remark = CONCAT(COALESCE(remark,''), ' 已应急调换至床位', ?) WHERE id = ?", newBed.get("bed_no"), faultId);
+        // 统一走入住周期换床：旧故障床保留 FAULT_PENDING，新床占用，占用记录与客户床位同步
+        stayService.onBedChanged(stayId, newBedId, "床位故障应急调换（故障单#" + faultId + "）");
+        jdbc.update("UPDATE bed SET service_status = 'FAULT_PENDING', bed_status = 1, current_stay_id = NULL, hold_expire_date = NULL WHERE id = ?", oldBedId);
+        Map<String, Object> newBed = jdbc.queryForMap("SELECT b.*, r.capacity, r.has_negative_pressure FROM bed b LEFT JOIN room r ON r.room_no = b.room_no WHERE b.id = ?", newBedId);
+        jdbc.update("UPDATE bed_fault SET remark = CONCAT(COALESCE(remark,''), ' 已应急调换至床位 ', ?) WHERE id = ?", newBed.get("bed_no"), faultId);
         faultLog(faultId, "应急调换", "客户【" + customer.get("customer_name") + "】由故障床调换至【" + newBed.get("bed_no") + "】，操作人：" + user.getNickname());
         bedOpsService.notifyFamily(customerId, "床位调整", "床位调整通知",
-                "因原床位维修，老人【" + customer.get("customer_name") + "】已调整至 " + newBed.get("bed_no") + " 床位，如有疑问请联系中心。");
+                "因原床位故障，老人【" + customer.get("customer_name") + "】已调整至 " + newBed.get("room_no") + " 房 " + newBed.get("bed_no") + " 床位，如有疑问请联系中心。");
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("fault", findFault(faultId));
-        result.put("newBed", newBed);
+        result.put("newBed", RowUtil.normalizeOne(newBed));
         return result;
     }
 
@@ -331,8 +340,9 @@ public class OpsBedService {
     public Map<String, Object> finishCleaning(Integer id, Map<String, Object> body) {
         Map<String, Object> record = findCleaning(id);
         if (!List.of("待执行", "不合格").contains(String.valueOf(record.get("status")))) throw new BusinessException(400, "该清洁任务当前状态不可提交");
-        jdbc.update("UPDATE bed_cleaning_record SET status = '待验收', finish_time = NOW(), operator_name = COALESCE(?, operator_name), method = COALESCE(?, method), remark = COALESCE(?, remark) WHERE id = ?",
-                text(body.get("operatorName")), text(body.get("method")), text(body.get("remark")), id);
+        UserContext.LoginUser cleaner = UserContext.require();
+        jdbc.update("UPDATE bed_cleaning_record SET status = '待验收', finish_time = NOW(), operator_id = COALESCE(operator_id, ?), operator_name = COALESCE(?, operator_name, ?), method = COALESCE(?, method), remark = COALESCE(?, remark) WHERE id = ?",
+                cleaner.getId(), text(body.get("operatorName")), cleaner.getNickname(), text(body.get("method")), text(body.get("remark")), id);
         return findCleaning(id);
     }
 
@@ -344,19 +354,29 @@ public class OpsBedService {
         String remark = text(body.get("remark"));
         UserContext.LoginUser user = UserContext.require();
         Integer bedId = ((Number) record.get("bedId")).intValue();
-        if (!"合格".equals(result)) {
-            jdbc.update("UPDATE bed_cleaning_record SET status = '不合格', inspector_name = ?, inspect_time = NOW(), remark = ? WHERE id = ?",
-                    user.getNickname(), remark, id);
-            return findCleaning(id);
+        List<Map<String, Object>> opRows = jdbc.queryForList("SELECT operator_id FROM bed_cleaning_record WHERE id = ?", id);
+        if (!opRows.isEmpty() && opRows.get(0).get("operator_id") != null
+                && ((Number) opRows.get(0).get("operator_id")).intValue() == user.getId()) {
+            throw new BusinessException(403, "清洁执行人与验收人不能为同一人，请由护士长/质控/院长等另一账号验收");
         }
         Map<String, Object> bed = jdbc.queryForMap("SELECT * FROM bed WHERE id = ?", bedId);
+        String service = bed.get("service_status") == null ? "" : String.valueOf(bed.get("service_status"));
+        if (!"CLEANING".equals(service) && !"DISINFECTING".equals(service)) {
+            throw new BusinessException(400, "床位当前不处于待清洁/待终末消毒状态（当前服务状态：" + service + "），不能验收该清洁任务");
+        }
+        if (!"合格".equals(result)) {
+            jdbc.update("UPDATE bed_cleaning_record SET status = '不合格', inspector_id = ?, inspector_name = ?, inspect_time = NOW(), remark = ? WHERE id = ?",
+                    user.getId(), user.getNickname(), remark, id);
+            return findCleaning(id);
+        }
         String oldStatus = "bed_status=" + bed.get("bed_status") + ",service_status=" + bed.get("service_status");
-        jdbc.update("UPDATE bed_cleaning_record SET status = '合格', inspector_name = ?, inspect_time = NOW(), remark = ? WHERE id = ?", user.getNickname(), remark, id);
-        if (Integer.valueOf(1).equals(((Number) bed.get("bed_status")).intValue())) {
-            jdbc.update("UPDATE bed SET service_status = 'NORMAL', last_disinfection_time = NOW() WHERE id = ?", bedId);
+        jdbc.update("UPDATE bed_cleaning_record SET status = '合格', inspector_id = ?, inspector_name = ?, inspect_time = NOW(), remark = ? WHERE id = ?",
+                user.getId(), user.getNickname(), remark, id);
+        if (Integer.valueOf(1).equals(((Number) bed.get("bed_status")).intValue()) && bed.get("current_stay_id") == null) {
+            jdbc.update("UPDATE bed SET service_status = 'NORMAL', last_disinfection_time = NOW() WHERE id = ? AND service_status IN ('CLEANING','DISINFECTING')", bedId);
             bedOpsService.logBedStatus(bedId, oldStatus, "bed_status=1,service_status=NORMAL", "清洁/终末消毒验收合格，床位恢复可用");
         } else {
-            bedOpsService.logBedStatus(bedId, oldStatus, oldStatus, "清洁/终末消毒验收合格（床位当前仍被占用）");
+            bedOpsService.logBedStatus(bedId, oldStatus, oldStatus, "清洁/终末消毒验收合格（床位当前仍被占用，未恢复为空闲）");
         }
         return findCleaning(id);
     }
@@ -394,8 +414,11 @@ public class OpsBedService {
         String type = text(body.get("isolationType"));
         List<String> allowed = List.of("AIRBORNE", "DROPLET", "CONTACT", "PROTECTIVE", "MDRO", "FEVER");
         if (customerId == null || !allowed.contains(type)) throw new BusinessException(400, "请选择客户和正确的隔离类型");
-        Map<String, Object> customer = jdbc.queryForMap("SELECT * FROM customer WHERE id = ? AND is_deleted = 0", customerId);
-        Integer bedId = customer.get("bed_id") == null ? null : ((Number) customer.get("bed_id")).intValue();
+        List<Map<String, Object>> stayRows = jdbc.queryForList(
+                "SELECT * FROM stay WHERE customer_id = ? AND status IN ('IN_RESIDENCE','OUT','HOSPITAL') ORDER BY id DESC LIMIT 1", customerId);
+        if (stayRows.isEmpty()) throw new BusinessException(400, "该客户当前不在住，不能登记隔离评估");
+        Long stayId = ((Number) stayRows.get(0).get("id")).longValue();
+        Integer bedId = stayRows.get(0).get("current_bed_id") == null ? null : ((Number) stayRows.get(0).get("current_bed_id")).intValue();
         if (bedId == null) throw new BusinessException(400, "该客户尚未分配床位");
         Integer active = jdbc.queryForObject("SELECT COUNT(*) FROM isolation_assessment WHERE customer_id = ? AND status = '隔离中'", Integer.class, customerId);
         if (active != null && active > 0) throw new BusinessException(400, "该客户已有生效中的隔离评估");
@@ -414,9 +437,10 @@ public class OpsBedService {
         LocalDate start = parseDate(body.get("startDate"));
         if (start == null) start = LocalDate.now();
         LocalDate end = parseDate(body.get("endDate"));
+        if (end != null && end.isBefore(start)) throw new BusinessException(400, "隔离结束日期不能早于开始日期");
         UserContext.LoginUser user = UserContext.require();
-        jdbc.update("INSERT INTO isolation_assessment(customer_id, bed_id, isolation_type, pathogen, start_date, end_date, status, assessor_id, assessor_name, approver_name, remark) VALUES(?,?,?,?,?,?, '隔离中', ?, ?, ?, ?)",
-                customerId, bedId, type, text(body.get("pathogen")), start, end, user.getId(), user.getNickname(), text(body.get("approverName")), text(body.get("remark")));
+        jdbc.update("INSERT INTO isolation_assessment(customer_id, bed_id, isolation_type, pathogen, start_date, end_date, status, assessor_id, assessor_name, approver_name, remark, stay_id) VALUES(?,?,?,?,?,?, '隔离中', ?, ?, ?, ?, ?)",
+                customerId, bedId, type, text(body.get("pathogen")), start, end, user.getId(), user.getNickname(), text(body.get("approverName")), text(body.get("remark")), stayId);
         Integer id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
         jdbc.update("UPDATE customer SET isolation_type = ? WHERE id = ?", type, customerId);
         bedOpsService.notifyFamily(customerId, "隔离安排", "隔离照护安排通知",
@@ -434,14 +458,15 @@ public class OpsBedService {
         jdbc.update("UPDATE isolation_assessment SET status = '已解除', release_time = NOW(), release_reason = ? WHERE id = ?",
                 StringUtils.hasText(text(body.get("releaseReason"))) ? text(body.get("releaseReason")) : "隔离期满/医嘱解除", id);
         jdbc.update("UPDATE customer SET isolation_type = NULL WHERE id = ?", customerId);
-        List<Map<String, Object>> custRows = jdbc.queryForList("SELECT bed_id FROM customer WHERE id = ?", customerId);
+        List<Map<String, Object>> custRows = jdbc.queryForList(
+                "SELECT current_bed_id AS bed_id FROM stay WHERE customer_id = ? AND status IN ('IN_RESIDENCE','OUT','HOSPITAL') ORDER BY id DESC LIMIT 1", customerId);
         if (!custRows.isEmpty() && custRows.get(0).get("bed_id") != null) {
             Integer bedId = ((Number) custRows.get(0).get("bed_id")).intValue();
             List<Map<String, Object>> bed = jdbc.queryForList("SELECT * FROM bed WHERE id = ?", bedId);
-            Integer occupied = jdbc.queryForObject("SELECT COUNT(*) FROM customer WHERE bed_id = ? AND is_deleted = 0", Integer.class, bedId);
+            // 隔离解除时若床位已空出（无当前占用周期）需终末消毒；客户仍在住则不消毒
             if (!bed.isEmpty() && Integer.valueOf(1).equals(((Number) bed.get(0).get("bed_status")).intValue())
                     && "NORMAL".equals(String.valueOf(bed.get(0).get("service_status")))
-                    && (occupied == null || occupied == 0)) {
+                    && bed.get(0).get("current_stay_id") == null) {
                 String oldStatus = "bed_status=" + bed.get(0).get("bed_status") + ",service_status=" + bed.get(0).get("service_status");
                 jdbc.update("UPDATE bed SET service_status = 'DISINFECTING' WHERE id = ?", bedId);
                 bedOpsService.createCleaningRecord(bedId, "TERMINAL", "隔离解除后终末消毒");
@@ -486,8 +511,13 @@ public class OpsBedService {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM special_approval WHERE id = ?", id);
         if (rows.isEmpty()) throw new BusinessException(404, "特批申请不存在");
         if (!"待审批".equals(String.valueOf(rows.get(0).get("status")))) throw new BusinessException(400, "该特批申请已审批");
+        UserContext.LoginUser approver = UserContext.require();
+        Object applyBy = rows.get(0).get("apply_by");
+        if (applyBy != null && ((Number) applyBy).intValue() == approver.getId()) {
+            throw new BusinessException(403, "审批人不能是特批申请人本人");
+        }
         jdbc.update("UPDATE special_approval SET status = ?, audit_by = ?, audit_time = NOW(), audit_remark = ? WHERE id = ?",
-                result == 1 ? "已通过" : "已拒绝", UserContext.require().getNickname(), text(body.get("auditRemark")), id);
+                result == 1 ? "已通过" : "已拒绝", approver.getNickname(), text(body.get("auditRemark")), id);
         return listOverrides(null).stream().filter(o -> Integer.valueOf(id).equals(o.get("id"))).findFirst().orElse(null);
     }
 
@@ -515,23 +545,10 @@ public class OpsBedService {
     }
 
     public Map<String, Object> updateStay(Integer customerId, Map<String, Object> body) {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM customer WHERE id = ? AND is_deleted = 0", customerId);
-        if (rows.isEmpty()) throw new BusinessException(404, "客户不存在");
-        String stayStatus = text(body.get("stayStatus"));
-        String stayType = text(body.get("stayType"));
-        if (stayStatus != null && !List.of("IN_RESIDENCE", "OUT", "HOSPITAL", "DISCHARGED", "DEAD", "TRIAL", "RUN_AWAY", "OVERDUE").contains(stayStatus)) {
-            throw new BusinessException(400, "不支持的居住状态");
-        }
-        if (stayType != null && !List.of("LONG_TERM", "SHORT_TERM", "RESPITE", "TRIAL", "TEMP").contains(stayType)) {
-            throw new BusinessException(400, "不支持的居住类型");
-        }
-        Integer levelId = toInt(body.get("levelId"));
-        Integer userId = toInt(body.get("userId"));
-        jdbc.update("UPDATE customer SET stay_status = COALESCE(?, stay_status), stay_type = COALESCE(?, stay_type), admission_source = COALESCE(?, admission_source), level_id = COALESCE(?, level_id), user_id = COALESCE(?, user_id) WHERE id = ?",
-                stayStatus, stayType, body.containsKey("admissionSource") ? text(body.get("admissionSource")) : null, levelId, userId, customerId);
-        return listStays(null, null).stream().filter(s -> Integer.valueOf(customerId).equals(s.get("customerId"))).findFirst().orElse(null);
+        throw new BusinessException(410, "该入口已下线：居住状态只能通过入住登记、外出/回院、退住结算流程变更");
     }
 
+    // __HOLD_METHODS__
     public List<Map<String, Object>> listHolds(String status) {
         jdbc.update("UPDATE bed_hold SET status = '已到期' WHERE status = '生效中' AND end_date < CURDATE()");
         List<Object> args = new ArrayList<>();
@@ -547,30 +564,73 @@ public class OpsBedService {
         return RowUtil.normalize(jdbc.queryForList(sql.toString(), args.toArray()));
     }
 
+    @Transactional
     public Map<String, Object> saveHold(Integer userId, Map<String, Object> body) {
         Integer customerId = toInt(body.get("customerId"));
         if (customerId == null) throw new BusinessException(400, "请选择客户");
-        Map<String, Object> customer = jdbc.queryForMap("SELECT * FROM customer WHERE id = ? AND is_deleted = 0", customerId);
+        Map<String, Object> stay = stayService.requireInHouse(customerId);
+        Long stayId = ((Number) stay.get("id")).longValue();
+        Map<String, Object> customer = jdbc.queryForMap("SELECT id, customer_name FROM customer WHERE id = ?", customerId);
         LocalDate start = parseDate(body.get("startDate"));
         LocalDate end = parseDate(body.get("endDate"));
         if (start == null) start = LocalDate.now();
         if (end == null || end.isBefore(start)) throw new BusinessException(400, "请选择正确的保留截止日期");
         Integer bedId = toInt(body.get("bedId"));
-        if (bedId == null && customer.get("bed_id") != null) bedId = ((Number) customer.get("bed_id")).intValue();
+        if (bedId == null && stay.get("current_bed_id") != null) bedId = ((Number) stay.get("current_bed_id")).intValue();
+        if (bedId == null) throw new BusinessException(400, "请选择要保留/锁定的床位");
+        Integer overlaps = jdbc.queryForObject("SELECT COUNT(*) FROM bed_hold WHERE bed_id = ? AND status = '生效中' AND start_date <= ? AND end_date >= ?",
+                Integer.class, bedId, end, start);
+        if (overlaps != null && overlaps > 0) throw new BusinessException(400, "该床位在所选期间已有生效中的保留/预约记录");
         String type = StringUtils.hasText(text(body.get("holdType"))) ? text(body.get("holdType")) : "保留床位";
         BigDecimal fee = parseDecimal(body.get("fee"));
+        if (fee.compareTo(BigDecimal.ZERO) < 0) throw new BusinessException(400, "保留费用不能为负数");
+        List<Map<String, Object>> beds = jdbc.queryForList("SELECT id, bed_status, current_stay_id, service_status FROM bed WHERE id = ?", bedId);
+        if (beds.isEmpty()) throw new BusinessException(404, "床位不存在");
+        Map<String, Object> bed = beds.get(0);
+        Long bedStay = bed.get("current_stay_id") == null ? null : ((Number) bed.get("current_stay_id")).longValue();
+        if (bedStay == null) {
+            if (!"NORMAL".equals(String.valueOf(bed.get("service_status"))) || ((Number) bed.get("bed_status")).intValue() != 1) {
+                throw new BusinessException(400, "该床位当前不可用于预约/保留（维修、待清洁或已占用）");
+            }
+            jdbc.update("UPDATE bed SET hold_expire_date = ? WHERE id = ?", end, bedId);
+        } else if (bedStay.equals(stayId)) {
+            // 在住老人保留床位：床仍归该周期所有，但标记为保留/外出，不可分配给其他人
+            jdbc.update("UPDATE bed SET bed_status = 3 WHERE id = ? AND current_stay_id = ?", bedId, stayId);
+        } else {
+            throw new BusinessException(400, "该床位已被其他住户占用");
+        }
         UserContext.LoginUser user = UserContext.require();
-        jdbc.update("INSERT INTO bed_hold(customer_id, bed_id, hold_type, start_date, end_date, fee, status, remark, created_by) VALUES(?,?,?,?,?,?, '生效中', ?, ?)",
-                customerId, bedId, type, start, end, fee, text(body.get("remark")), userId);
+        jdbc.update("INSERT INTO bed_hold(customer_id, bed_id, hold_type, start_date, end_date, fee, status, remark, stay_id, created_by) VALUES(?,?,?,?,?,?, '生效中', ?, ?, ?)",
+                customerId, bedId, type, start, end, fee, text(body.get("remark")), stayId, userId);
         Integer id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
         bedOpsService.notifyFamily(customerId, "床位保留", type + "通知",
                 "老人【" + customer.get("customer_name") + "】的" + type + "已登记，保留至 " + end + "，费用 ¥" + fee + "。");
         return listHolds(null).stream().filter(h -> Integer.valueOf(id).equals(h.get("id"))).findFirst().orElse(null);
     }
 
+    @Transactional
     public Map<String, Object> releaseHold(Integer id, Map<String, Object> body) {
-        int affected = jdbc.update("UPDATE bed_hold SET status = '已释放', remark = COALESCE(?, remark) WHERE id = ? AND status = '生效中'", text(body.get("remark")), id);
-        if (affected == 0) throw new BusinessException(400, "保留床位记录不存在或已失效");
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM bed_hold WHERE id = ?", id);
+        if (rows.isEmpty()) throw new BusinessException(404, "保留床位记录不存在");
+        Map<String, Object> hold = rows.get(0);
+        int affected = jdbc.update("UPDATE bed_hold SET status = '已释放', released_by = ?, remark = COALESCE(?, remark) WHERE id = ? AND status IN ('生效中','已到期')",
+                UserContext.require().getNickname(), text(body.get("remark")), id);
+        if (affected == 0) throw new BusinessException(400, "保留床位记录不存在或已释放");
+        Integer bedId = hold.get("bed_id") == null ? null : ((Number) hold.get("bed_id")).intValue();
+        Long stayId = hold.get("stay_id") == null ? null : ((Number) hold.get("stay_id")).longValue();
+        if (bedId != null) {
+            List<Map<String, Object>> beds = jdbc.queryForList("SELECT id, bed_status, current_stay_id, hold_expire_date FROM bed WHERE id = ?", bedId);
+            if (!beds.isEmpty()) {
+                Map<String, Object> bed = beds.get(0);
+                Long cur = bed.get("current_stay_id") == null ? null : ((Number) bed.get("current_stay_id")).longValue();
+                if (cur == null && bed.get("hold_expire_date") != null) {
+                    jdbc.update("UPDATE bed SET hold_expire_date = NULL WHERE id = ?", bedId);
+                } else if (cur != null && stayId != null && cur.equals(stayId) && ((Number) bed.get("bed_status")).intValue() == 3) {
+                    // 保留结束：老人仍在住则床位恢复“有人”（由实际回院/续住决定）
+                    jdbc.update("UPDATE bed SET bed_status = 2 WHERE id = ? AND current_stay_id = ?", bedId, stayId);
+                }
+            }
+        }
         return listHolds(null).stream().filter(h -> Integer.valueOf(id).equals(h.get("id"))).findFirst().orElse(null);
     }
 

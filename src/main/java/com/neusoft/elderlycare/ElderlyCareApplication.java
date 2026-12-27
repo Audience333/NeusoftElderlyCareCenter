@@ -9,6 +9,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  */
 @SpringBootApplication
 @MapperScan("com.neusoft.elderlycare.mapper")
+@org.springframework.scheduling.annotation.EnableScheduling
 public class ElderlyCareApplication {
 
     public static void main(String[] args) {

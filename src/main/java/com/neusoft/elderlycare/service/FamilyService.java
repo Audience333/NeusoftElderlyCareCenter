@@ -36,14 +36,19 @@ public class FamilyService {
     private final NurseService nurseService;
     private final CustomerNurseItemMapper customerNurseItemMapper;
     private final NurseContentMapper nurseContentMapper;
+    private final LedgerService ledger;
+    private final PaymentGateway paymentGateway;
 
     public FamilyService(JdbcTemplate jdbc, CustomerService customerService, NurseService nurseService,
-                         CustomerNurseItemMapper customerNurseItemMapper, NurseContentMapper nurseContentMapper) {
+                         CustomerNurseItemMapper customerNurseItemMapper, NurseContentMapper nurseContentMapper,
+                         LedgerService ledger, PaymentGateway paymentGateway) {
         this.jdbc = jdbc;
         this.customerService = customerService;
         this.nurseService = nurseService;
         this.customerNurseItemMapper = customerNurseItemMapper;
         this.nurseContentMapper = nurseContentMapper;
+        this.ledger = ledger;
+        this.paymentGateway = paymentGateway;
     }
 
     private void ensureNotElder() {
@@ -110,8 +115,8 @@ public class FamilyService {
                 "SELECT id, customer_id AS customerId, type, title, content, priority, status, handler, handle_result AS handleResult, " +
                         "create_time AS createTime, handle_time AS handleTime FROM service_ticket WHERE create_by = ? ORDER BY id DESC LIMIT 10", userId)));
         result.put("notifications", RowUtil.normalize(jdbc.queryForList(
-                "SELECT id, customer_id AS customerId, notify_type AS notifyType, title, content, is_read AS isRead, create_time AS createTime " +
-                        "FROM notification_record WHERE customer_id = ? ORDER BY id DESC LIMIT 15", cid)));
+                "SELECT id, customer_id AS customerId, notify_type AS notifyType, title, content, is_read AS isRead, read_at AS readAt, create_time AS createTime " +
+                        "FROM notification_record WHERE customer_id = ? AND (user_id = ? OR user_id IS NULL) ORDER BY id DESC LIMIT 30", cid, userId)));
         return result;
     }
 
@@ -150,20 +155,20 @@ public class FamilyService {
         if ("已取消".equals(status) || "已退款".equals(status)) {
             throw new BusinessException(400, "该账单当前状态不可支付");
         }
-        BigDecimal amount = RowUtil.decimal(bill.get("amount"));
-        BigDecimal paid = RowUtil.decimal(bill.get("paid_amount"));
-        BigDecimal remaining = amount.subtract(paid);
+        BigDecimal remaining = ledger.nz(RowUtil.decimal(bill.get("amount"))).subtract(ledger.paidOnBill(billId));
         if (remaining.compareTo(BigDecimal.ZERO) <= 0) {
             throw new BusinessException(400, "该账单无需支付");
         }
         UserContext.LoginUser user = UserContext.require();
-        jdbc.update("INSERT INTO finance_payment(bill_id, amount, pay_method, operator_id, operator_name, remark) VALUES(?,?,?,?,?,?)",
-                billId, remaining, "家属在线支付", user.getId(), user.getNickname(), "家属端在线支付账单");
-        jdbc.update("UPDATE finance_bill SET paid_amount = amount, status = '已支付', update_time = NOW() WHERE id = ?", billId);
-        List<Map<String, Object>> updated = RowUtil.normalize(jdbc.queryForList(
+        Long stayId = bill.get("stay_id") == null ? null : ((Number) bill.get("stay_id")).longValue();
+        // 统一走支付网关抽象（当前为 Mock），生成第三方交易号后写资金流水；重复请求按交易号幂等
+        PaymentGateway.PayResult result = paymentGateway.pay("BILL", stayId, billId.longValue(), remaining, null);
+        if (!result.success()) throw new BusinessException(400, "支付未成功：" + result.message());
+        ledger.payBill(billId, remaining, "在线支付(" + result.channel() + ")", "FAMILY_ONLINE", result.refNo(),
+                user.getNickname(), user.getId(), "家属端在线支付账单（模拟支付渠道）");
+        return RowUtil.normalizeOne(jdbc.queryForMap(
                 "SELECT id, customer_id AS customerId, bill_type AS billType, amount, paid_amount AS paidAmount, status, period, due_date AS dueDate, " +
                         "invoice_no AS invoiceNo, remark, create_time AS createTime, update_time AS updateTime FROM finance_bill WHERE id = ?", billId));
-        return updated.get(0);
     }
 
     @Transactional
@@ -181,23 +186,32 @@ public class FamilyService {
             throw new BusinessException(400, "请选择服务到期时间");
         }
         CustomerNurseItem renewed = nurseService.renewCustomerNurseItem(customerNurseItemId, req);
-        NurseContent content = nurseContentMapper.selectById(item.getItemId());
-        String itemName = content == null ? "护理项目" : content.getNursingName();
-        BigDecimal unitPrice = parsePrice(content == null ? null : content.getServicePrice());
+        Map<String, Object> snap = jdbc.queryForMap("SELECT stay_id, unit_price_snapshot, item_name_snapshot, custormer_id FROM customernurseitem WHERE id = ?", customerNurseItemId);
+        String itemName = snap.get("item_name_snapshot") == null ? "护理项目" : String.valueOf(snap.get("item_name_snapshot"));
+        BigDecimal unitPrice = parsePrice(snap.get("unit_price_snapshot") == null ? null : String.valueOf(snap.get("unit_price_snapshot")));
         BigDecimal amount = unitPrice.multiply(BigDecimal.valueOf(req.getAddNumber()));
+        Long stayId = snap.get("stay_id") == null ? null : ((Number) snap.get("stay_id")).longValue();
+        Integer customerId = ((Number) snap.get("custormer_id")).intValue();
         LocalDate today = LocalDate.now();
         String period = today.getYear() + "-" + String.format("%02d", today.getMonthValue());
         UserContext.LoginUser user = UserContext.require();
-        jdbc.update("INSERT INTO finance_bill(customer_id, bill_type, amount, paid_amount, status, period, due_date, remark, create_time, update_time) VALUES(?,?,?,?,?,?,?,?,NOW(),NOW())",
-                item.getCustomerId(), "护理续费", amount, amount, "已支付", period, today,
-                "家属在线续费：" + itemName + " × " + req.getAddNumber());
+        PaymentGateway.PayResult pay = paymentGateway.pay("RENEW", stayId, null, amount, "RENEW-" + customerNurseItemId + "-" + System.currentTimeMillis());
+        jdbc.update("INSERT INTO finance_bill(customer_id, bill_type, amount, paid_amount, status, period, due_date, remark, create_time, update_time, stay_id, source) VALUES(?,?,?,?,'已支付',?,?,?,NOW(),NOW(),?,?)",
+                customerId, "护理续费", amount, amount, period, today,
+                "家属在线续费：" + itemName + " × " + req.getAddNumber(), stayId, "FAMILY_RENEW");
         Integer billId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
-        jdbc.update("INSERT INTO finance_payment(bill_id, amount, pay_method, operator_id, operator_name, remark) VALUES(?,?,?,?,?,?)",
-                billId, amount, "家属在线支付", user.getId(), user.getNickname(), "在线续费自动支付");
+        jdbc.update("INSERT INTO finance_bill_item(bill_id, fee_type, description, quantity, unit_price, amount) VALUES(?,?,?,?,?,?)",
+                billId, "护理续费", itemName + " ×" + req.getAddNumber(), BigDecimal.valueOf(req.getAddNumber()), unitPrice, amount);
+        if (amount.compareTo(BigDecimal.ZERO) > 0) {
+            ledger.record("BILL_PAYMENT", amount, customerId, stayId, billId.longValue(), "在线支付(" + pay.channel() + ")", "FAMILY_ONLINE",
+                    pay.refNo(), "在线续费自动支付（模拟支付渠道）", user.getNickname(), user.getId(), java.time.LocalDateTime.now());
+            ledger.recomputeBill(billId);
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("item", renewed);
         result.put("billId", billId);
         result.put("amount", amount);
+        result.put("payChannel", pay.channel());
         return result;
     }
 
@@ -248,7 +262,12 @@ public class FamilyService {
     public Map<String, Object> submitTicket(Integer userId, Map<String, Object> body) {
         Integer customerId = toInt(body.get("customerId"));
         resolveCustomerId(userId, customerId);
-        String type = toStr(body.get("type"));
+        UserContext.LoginUser login = UserContext.require();
+        String reqType = toStr(body.get("type"));
+        if (Integer.valueOf(13).equals(login.getRoleId()) && !"呼叫".equals(reqType) && !"评价".equals(reqType)) {
+            throw new BusinessException(403, "长者自助账号仅支持查看信息、一键呼叫和评价，其他服务单请由家属提交");
+        }
+        String type = reqType;
         if (!StringUtils.hasText(type)) {
             type = "建议";
         }
@@ -276,6 +295,20 @@ public class FamilyService {
         return RowUtil.normalize(jdbc.queryForList(
                 "SELECT id, customer_id AS customerId, type, title, content, priority, status, handler, handle_result AS handleResult, " +
                         "create_time AS createTime, handle_time AS handleTime FROM service_ticket WHERE create_by = ? ORDER BY id DESC", userId));
+    }
+
+    /** 标记通知已读：只能操作本人（或未指定接收人且属于已绑定老人）的通知 */
+    public void markNotificationRead(Integer userId, Integer notificationId) {
+        if (notificationId == null) throw new BusinessException(400, "通知ID不能为空");
+        int affected = jdbc.update("UPDATE notification_record SET is_read = 1, read_at = NOW() WHERE id = ? "
+                + "AND (user_id = ? OR (user_id IS NULL AND customer_id IN (SELECT customer_id FROM family_customer WHERE user_id = ?)))",
+                notificationId, userId, userId);
+        if (affected == 0) throw new BusinessException(404, "通知不存在或不属于当前账号");
+    }
+
+    public void markAllNotificationsRead(Integer userId, Integer customerId) {
+        Integer cid = resolveCustomerId(userId, customerId);
+        jdbc.update("UPDATE notification_record SET is_read = 1, read_at = NOW() WHERE customer_id = ? AND (user_id = ? OR user_id IS NULL) AND is_read = 0", cid, userId);
     }
 
     private Integer toInt(Object v) {

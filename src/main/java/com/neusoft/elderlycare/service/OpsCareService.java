@@ -24,10 +24,17 @@ public class OpsCareService {
 
     private final JdbcTemplate jdbc;
     private final BedOpsService bedOpsService;
+    private final NurseService nurseService;
+    private final CareExecutionService careExecutionService;
+    private final StayService stayService;
 
-    public OpsCareService(JdbcTemplate jdbc, BedOpsService bedOpsService) {
+    public OpsCareService(JdbcTemplate jdbc, BedOpsService bedOpsService, NurseService nurseService,
+                          CareExecutionService careExecutionService, StayService stayService) {
         this.jdbc = jdbc;
         this.bedOpsService = bedOpsService;
+        this.nurseService = nurseService;
+        this.careExecutionService = careExecutionService;
+        this.stayService = stayService;
     }
 
     public List<Map<String, Object>> levels() {
@@ -43,7 +50,7 @@ public class OpsCareService {
                         "a.risk_score AS riskScore, a.fall_risk AS fallRisk, a.pressure_risk AS pressureRisk, a.swallow_risk AS swallowRisk, a.wander_risk AS wanderRisk, " +
                         "a.result_level_id AS resultLevelId, a.result_level_name AS resultLevelName, a.suggestion, a.next_assess_date AS nextAssessDate, " +
                         "a.assessor_name AS assessorName, a.create_time AS createTime FROM admission_assessment a JOIN customer c ON c.id = a.customer_id " +
-                        "WHERE c.is_deleted = 0 ");
+                        "WHERE c.is_deleted = 0 AND (a.is_deleted IS NULL OR a.is_deleted = 0) ");
         if (StringUtils.hasText(customerName)) { sql.append(" AND c.customer_name LIKE ? "); args.add("%" + customerName.trim() + "%"); }
         sql.append(" ORDER BY a.id DESC");
         return RowUtil.normalize(jdbc.queryForList(sql.toString(), args.toArray()));
@@ -55,6 +62,9 @@ public class OpsCareService {
         if (customerId == null) throw new BusinessException(400, "请选择评估客户");
         List<Map<String, Object>> custs = jdbc.queryForList("SELECT * FROM customer WHERE id = ? AND is_deleted = 0", customerId);
         if (custs.isEmpty()) throw new BusinessException(404, "客户不存在");
+        if (jdbc.queryForList("SELECT id FROM stay WHERE customer_id = ? AND status IN ('IN_RESIDENCE','OUT','HOSPITAL') ORDER BY id DESC LIMIT 1", customerId).isEmpty()) {
+            throw new BusinessException(400, "该客户当前不在住，不能进行在住评估");
+        }
         Map<String, Object> customer = custs.get(0);
         String type = StringUtils.hasText(text(body.get("assessType"))) ? text(body.get("assessType")) : "定期";
         LocalDate assessDate = parseDate(body.get("assessDate"));
@@ -81,8 +91,9 @@ public class OpsCareService {
             id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
         }
         if (isTrue(body.get("applyLevel")) && levelId != null) {
-            jdbc.update("UPDATE customer SET level_id = ? WHERE id = ?", levelId, customerId);
-            bedOpsService.notifyFamily(customerId, "护理级别", "护理级别调整通知", "经复评，老人护理级别已调整为【" + levelName + "】，如有疑问请联系中心。");
+            // 统一走护理级别变更服务：记录变更单、同步入住周期，不删除已购权益
+            nurseService.setCustomerLevel(customerId, levelId);
+            bedOpsService.notifyFamily(customerId, "护理级别", "护理级别调整通知", "经复评，老人护理级别已调整为【" + levelName + "】，原有已购未用完的护理项目继续有效至到期，如有疑问请联系中心。");
         }
         final int savedId = id;
         return assessments(null).stream().filter(a -> Integer.valueOf(savedId).equals(a.get("id"))).findFirst().orElse(null);
@@ -161,21 +172,45 @@ public class OpsCareService {
         String title = text(body.get("title"));
         String dueTime = normalizeDateTime(text(body.get("dueTime")));
         if (customerId == null || !StringUtils.hasText(title) || !StringUtils.hasText(dueTime)) throw new BusinessException(400, "请填写客户、任务标题和截止时间");
+        Map<String, Object> stay = stayService.findInHouseStay(customerId);
+        if (stay == null) throw new BusinessException(400, "该客户当前不在住，不能创建护理任务");
         Integer assignedId = toInt(body.get("assignedUserId"));
         String assignedName = null;
         if (assignedId != null) {
-            List<String> names = jdbc.queryForList("SELECT nickname FROM `user` WHERE id = ?", String.class, assignedId);
-            assignedName = names.isEmpty() ? null : names.get(0);
+            List<String> names = jdbc.queryForList("SELECT nickname FROM `user` WHERE id = ? AND is_deleted = 0", String.class, assignedId);
+            if (names.isEmpty()) throw new BusinessException(404, "任务负责人不存在");
+            assignedName = names.get(0);
         }
-        jdbc.update("INSERT INTO care_task(customer_id, task_type, title, due_time, assigned_user_id, assigned_name, create_by) VALUES(?,?,?,?,?,?,?)",
-                customerId, StringUtils.hasText(text(body.get("taskType"))) ? text(body.get("taskType")) : "其他", title, dueTime, assignedId, assignedName, UserContext.require().getId());
+        Integer entitlementId = toInt(body.get("entitlementId"));
+        int quantity = toInt(body.get("quantity")) == null ? 1 : Math.max(toInt(body.get("quantity")), 1);
+        if (entitlementId != null) {
+            Integer cnt = jdbc.queryForObject("SELECT COUNT(*) FROM customernurseitem WHERE id = ? AND custormer_id = ? AND (is_deleted IS NULL OR is_deleted = 0) AND status = 'ACTIVE'",
+                    Integer.class, entitlementId, customerId);
+            if (cnt == null || cnt == 0) throw new BusinessException(400, "关联的护理权益不存在、已失效或不属于该客户");
+        }
+        jdbc.update("INSERT INTO care_task(customer_id, task_type, title, due_time, assigned_user_id, assigned_name, create_by, stay_id, entitlement_id, quantity) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                customerId, StringUtils.hasText(text(body.get("taskType"))) ? text(body.get("taskType")) : "其他", title, dueTime, assignedId, assignedName,
+                UserContext.require().getId(), ((Number) stay.get("id")).longValue(), entitlementId, quantity);
         Integer id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
         return careTasks(null, null).stream().filter(t -> Integer.valueOf(id).equals(t.get("id"))).findFirst().orElse(null);
     }
 
+    /** 完成护理任务：若任务关联了护理权益，则同步生成护理记录、扣减次数并校验有效期/频次（同一事务） */
+    @org.springframework.transaction.annotation.Transactional
     public Map<String, Object> completeTask(Integer id, Map<String, Object> body) {
-        int affected = jdbc.update("UPDATE care_task SET status = '已完成', complete_time = NOW(), complete_remark = ? WHERE id = ? AND status = '待执行'",
-                text(body.get("completeRemark")), id);
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM care_task WHERE id = ? FOR UPDATE", id);
+        if (rows.isEmpty()) throw new BusinessException(404, "任务不存在");
+        Map<String, Object> task = rows.get(0);
+        if (!"待执行".equals(String.valueOf(task.get("status")))) throw new BusinessException(400, "任务不存在或已处理");
+        String remark = text(body.get("completeRemark"));
+        if (task.get("entitlement_id") != null) {
+            Long entId = ((Number) task.get("entitlement_id")).longValue();
+            int qty = task.get("quantity") == null ? 1 : ((Number) task.get("quantity")).intValue();
+            UserContext.LoginUser op = UserContext.require();
+            careExecutionService.executeCore(entId, qty, java.time.LocalDateTime.now(),
+                    "护理任务执行：" + task.get("title") + (remark == null ? "" : "；" + remark), op.getId(), id.longValue(), false);
+        }
+        int affected = jdbc.update("UPDATE care_task SET status = '已完成', complete_time = NOW(), complete_remark = ? WHERE id = ? AND status = '待执行'", remark, id);
         if (affected == 0) throw new BusinessException(400, "任务不存在或已处理");
         return careTasks(null, null).stream().filter(t -> Integer.valueOf(id).equals(t.get("id"))).findFirst().orElse(null);
     }
@@ -242,7 +277,8 @@ public class OpsCareService {
 
     public List<Map<String, Object>> staffOptions() {
         return RowUtil.normalize(jdbc.queryForList(
-                "SELECT u.id, u.nickname AS nickname, u.username, r.name AS roleName FROM `user` u LEFT JOIN role r ON r.id = u.role_id WHERE u.is_deleted = 0 AND u.role_id IN (1,2,4,6,14) ORDER BY u.id"));
+                "SELECT u.id, u.nickname AS nickname, u.username, r.name AS roleName FROM `user` u LEFT JOIN role r ON r.id = u.role_id "
+                        + "WHERE u.is_deleted = 0 AND u.role_id NOT IN (3, 12, 13) ORDER BY u.id"));
     }
 
     // ===================== 价格与合同 =====================
@@ -294,6 +330,7 @@ public class OpsCareService {
         StringBuilder sql = new StringBuilder(
                 "SELECT ct.id, ct.customer_id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, ct.contract_no AS contractNo, " +
                         "ct.start_date AS startDate, ct.end_date AS endDate, ct.monthly_fee AS monthlyFee, ct.deposit, ct.status, ct.sign_date AS signDate, ct.remark, " +
+                        "ct.version, ct.prev_id AS prevId, ct.terminated_at AS terminatedAt, " +
                         "DATEDIFF(ct.end_date, CURDATE()) AS daysLeft FROM contract ct JOIN customer c ON c.id = ct.customer_id LEFT JOIN bed b ON b.id = c.bed_id " +
                         "WHERE c.is_deleted = 0 ");
         if (StringUtils.hasText(customerName)) { sql.append(" AND c.customer_name LIKE ? "); args.add("%" + customerName.trim() + "%"); }
@@ -321,23 +358,36 @@ public class OpsCareService {
                     customerId, no, start, end, monthly, deposit, status, parseDate(body.get("signDate")), text(body.get("remark")));
             id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
         }
-        jdbc.update("UPDATE customer SET expiration_date = ? WHERE id = ?", end, customerId);
+        stayService.syncCheckoutDate(customerId, end);
+        jdbc.update("UPDATE stay SET contract_id = ? WHERE customer_id = ? AND status IN ('RESERVED','IN_RESIDENCE','OUT','HOSPITAL')", id, customerId);
         final int savedId = id;
         return contracts(null, null).stream().filter(c -> Integer.valueOf(savedId).equals(c.get("id"))).findFirst().orElse(null);
     }
 
+    /** 合同续签：新增一条新版本合同（version+1, prev_id=原合同），原合同标记“已续签”，不再覆盖历史条款 */
+    @org.springframework.transaction.annotation.Transactional
     public Map<String, Object> renewContract(Integer id, Map<String, Object> body) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM contract WHERE id = ?", id);
         if (rows.isEmpty()) throw new BusinessException(404, "合同不存在");
         Map<String, Object> ct = rows.get(0);
         LocalDate newEnd = parseDate(body.get("endDate"));
         if (newEnd == null || newEnd.isBefore(LocalDate.now())) throw new BusinessException(400, "请选择不早于今天的续签到期日");
+        LocalDate oldEnd = ct.get("end_date") == null ? null : LocalDate.parse(String.valueOf(ct.get("end_date")).substring(0, 10));
+        LocalDate newStart = oldEnd == null ? LocalDate.now() : oldEnd.plusDays(1);
+        if (newStart.isAfter(newEnd)) newStart = LocalDate.now();
         BigDecimal monthly = body.get("monthlyFee") == null ? decimal(ct.get("monthly_fee")) : decimal(body.get("monthlyFee"));
-        jdbc.update("UPDATE contract SET end_date=?, monthly_fee=?, status='生效中', remark=CONCAT(COALESCE(remark,''),'；续签至',?) WHERE id=?", newEnd, monthly, newEnd, id);
+        int version = ct.get("version") == null ? 1 : ((Number) ct.get("version")).intValue();
         Integer customerId = ((Number) ct.get("customer_id")).intValue();
-        jdbc.update("UPDATE customer SET expiration_date = ? WHERE id = ?", newEnd, customerId);
+        jdbc.update("UPDATE contract SET status = '已续签', terminated_at = NOW() WHERE id = ?", id);
+        jdbc.update("INSERT INTO contract(customer_id, contract_no, start_date, end_date, monthly_fee, deposit, status, sign_date, remark, version, prev_id) VALUES(?,?,?,?,?,?, '生效中', CURDATE(), ?, ?, ?)",
+                customerId, ct.get("contract_no") + "-R" + (version + 1), newStart, newEnd, monthly, ct.get("deposit"),
+                "续签自合同 #" + id + "（第 " + (version + 1) + " 版）", version + 1, id);
+        Integer newId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
+        stayService.syncCheckoutDate(customerId, newEnd);
+        jdbc.update("UPDATE stay SET contract_id = ? WHERE customer_id = ? AND status IN ('RESERVED','IN_RESIDENCE','OUT','HOSPITAL')", newId, customerId);
         bedOpsService.notifyFamily(customerId, "合同续签", "合同续签通知", "老人合同已续签至 " + newEnd + "，月费用 ¥" + monthly + "。");
-        return contracts(null, null).stream().filter(c -> Integer.valueOf(id).equals(c.get("id"))).findFirst().orElse(null);
+        final int savedId = newId;
+        return contracts(null, null).stream().filter(c -> Integer.valueOf(savedId).equals(c.get("id"))).findFirst().orElse(null);
     }
 
     // ===================== 家属联系人、知情同意、探视限制 =====================
@@ -358,6 +408,11 @@ public class OpsCareService {
         if (customerId == null || !StringUtils.hasText(username)) throw new BusinessException(400, "请选择客户并填写家属账号");
         List<Map<String, Object>> users = jdbc.queryForList("SELECT * FROM `user` WHERE username = ? AND is_deleted = 0", username);
         if (users.isEmpty()) throw new BusinessException(404, "家属账号不存在，请先在基础数据维护中创建");
+        Integer roleId = users.get(0).get("role_id") == null ? null : ((Number) users.get(0).get("role_id")).intValue();
+        // 只允许绑定家属/监护人（3）或老人本人（13）门户账号，员工账号不得绑定为家属
+        if (roleId == null || (roleId != 3 && roleId != 13)) {
+            throw new BusinessException(400, "只能绑定“家属/监护人”或“老人本人”门户账号，员工账号不能作为家属绑定");
+        }
         Integer userId = ((Number) users.get(0).get("id")).intValue();
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM family_customer WHERE user_id = ? AND customer_id = ?", Integer.class, userId, customerId);
         if (count != null && count > 0) throw new BusinessException(400, "该家属账号已绑定此客户");
@@ -373,6 +428,12 @@ public class OpsCareService {
                 body.get("priority") == null ? null : toInt(body.get("priority")), id);
         if (affected == 0) throw new BusinessException(404, "家属绑定关系不存在");
         return familyContacts(null).stream().filter(c -> Integer.valueOf(id).equals(c.get("id"))).findFirst().orElse(null);
+    }
+
+    /** 解除家属/老人与客户的绑定关系（立即失去该老人数据的访问权限） */
+    public void deleteFamilyContact(Integer id) {
+        int affected = jdbc.update("DELETE FROM family_customer WHERE id = ?", id);
+        if (affected == 0) throw new BusinessException(404, "家属绑定关系不存在");
     }
 
     public List<Map<String, Object>> consents(String customerName, String status) {
@@ -463,6 +524,10 @@ public class OpsCareService {
     public Map<String, Object> followUpTicket(Integer id, Map<String, Object> body) {
         Integer satisfaction = toInt(body.get("satisfaction"));
         if (satisfaction == null || satisfaction < 1 || satisfaction > 5) throw new BusinessException(400, "满意度评分应为1-5");
+        List<Map<String, Object>> tRows = jdbc.queryForList("SELECT status, follow_up_time FROM service_ticket WHERE id = ?", id);
+        if (tRows.isEmpty()) throw new BusinessException(404, "服务工单不存在");
+        if (tRows.get(0).get("follow_up_time") != null) throw new BusinessException(400, "该工单已完成回访，不能重复录入满意度");
+        if (!List.of("已完成", "已关闭").contains(String.valueOf(tRows.get(0).get("status")))) throw new BusinessException(400, "只有已完成/已关闭的工单可以回访");
         int affected = jdbc.update("UPDATE service_ticket SET satisfaction = ?, follow_up_result = ?, follow_up_by = ?, follow_up_time = NOW() WHERE id = ?",
                 satisfaction, text(body.get("followUpResult")), UserContext.require().getNickname(), id);
         if (affected == 0) throw new BusinessException(404, "服务工单不存在");

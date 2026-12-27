@@ -24,9 +24,57 @@ import java.util.Map;
 public class PharmacistController {
 
     private final PharmacistService pharmacistService;
+    private final com.neusoft.elderlycare.service.MedicalOrderService medicalOrderService;
 
-    public PharmacistController(PharmacistService pharmacistService) {
+    public PharmacistController(PharmacistService pharmacistService,
+                                com.neusoft.elderlycare.service.MedicalOrderService medicalOrderService) {
         this.pharmacistService = pharmacistService;
+        this.medicalOrderService = medicalOrderService;
+    }
+
+    // ===================== 医嘱 / 审核 / 给药单 / 批次库存 =====================
+    @GetMapping("/orders")
+    public Result<List<Map<String, Object>>> orders(@RequestParam(required = false) String customerName,
+                                                    @RequestParam(required = false) String status,
+                                                    @RequestParam(required = false) String reviewStatus) {
+        return Result.ok(medicalOrderService.orders(customerName, status, reviewStatus));
+    }
+
+    @PostMapping("/orders")
+    public Result<Map<String, Object>> createOrder(@RequestBody Map<String, Object> body) {
+        return Result.ok("医嘱已开具，等待药师审核", medicalOrderService.createOrder(body));
+    }
+
+    @PutMapping("/orders/{id}/review")
+    public Result<Map<String, Object>> reviewOrder(@PathVariable Integer id, @RequestBody Map<String, Object> body) {
+        return Result.ok("医嘱审核完成", medicalOrderService.reviewOrder(id, body));
+    }
+
+    @PutMapping("/orders/{id}/stop")
+    public Result<Map<String, Object>> stopOrder(@PathVariable Integer id, @RequestBody(required = false) Map<String, Object> body) {
+        return Result.ok("医嘱已停用", medicalOrderService.stopOrder(id, body == null ? null : (body.get("reason") == null ? null : String.valueOf(body.get("reason")))));
+    }
+
+    @GetMapping("/schedules")
+    public Result<List<Map<String, Object>>> schedules(@RequestParam(required = false) String date,
+                                                       @RequestParam(required = false) String status,
+                                                       @RequestParam(required = false) String customerName) {
+        return Result.ok(medicalOrderService.schedules(date, status, customerName));
+    }
+
+    @GetMapping("/batches")
+    public Result<List<Map<String, Object>>> batches(@RequestParam(required = false) Integer medicineId) {
+        return Result.ok(medicalOrderService.batches(medicineId));
+    }
+
+    @PostMapping("/batches/stock-in")
+    public Result<Map<String, Object>> stockIn(@RequestBody Map<String, Object> body) {
+        return Result.ok("批次入库成功", medicalOrderService.stockIn(body));
+    }
+
+    @GetMapping("/stock-txns")
+    public Result<List<Map<String, Object>>> stockTxns(@RequestParam(required = false) Integer medicineId) {
+        return Result.ok(medicalOrderService.stockTxns(medicineId));
     }
 
     @GetMapping("/medicines")

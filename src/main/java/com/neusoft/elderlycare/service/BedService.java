@@ -35,15 +35,23 @@ public class BedService {
     private final CustomerMapper customerMapper;
     private final CustomerService customerService;
     private final BedOpsService bedOpsService;
+    private final BedStateService bedStateService;
+    private final StayService stayService;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     public BedService(BedMapper bedMapper, RoomMapper roomMapper, BedDetailsMapper bedDetailsMapper,
-                      CustomerMapper customerMapper, CustomerService customerService, BedOpsService bedOpsService) {
+                      CustomerMapper customerMapper, CustomerService customerService, BedOpsService bedOpsService,
+                      BedStateService bedStateService, StayService stayService,
+                      org.springframework.jdbc.core.JdbcTemplate jdbc) {
         this.bedMapper = bedMapper;
         this.roomMapper = roomMapper;
         this.bedDetailsMapper = bedDetailsMapper;
         this.customerMapper = customerMapper;
         this.customerService = customerService;
         this.bedOpsService = bedOpsService;
+        this.bedStateService = bedStateService;
+        this.stayService = stayService;
+        this.jdbc = jdbc;
     }
 
     /**
@@ -54,11 +62,15 @@ public class BedService {
         List<Room> allRooms = roomMapper.selectList(new LambdaQueryWrapper<Room>().orderByAsc(Room::getId));
         List<Customer> activeCustomers = customerMapper.selectList(new LambdaQueryWrapper<Customer>()
                 .eq(Customer::getIsDeleted, 0));
+        // 床位当前住客以入住周期与床位的占用关系为准（已退住周期的旧 bed_id 不再影响床位图）
         Map<Integer, Customer> occupantByBed = new HashMap<>();
-        for (Customer c : activeCustomers) {
-            if (c.getBedId() != null) {
-                occupantByBed.putIfAbsent(c.getBedId(), c);
-            }
+        for (Map<String, Object> row : jdbc.queryForList(
+                "SELECT s.current_bed_id AS bed_id, c.id, c.customer_name AS customer_name FROM stay s JOIN customer c ON c.id = s.customer_id "
+                        + "WHERE s.status IN ('IN_RESIDENCE','OUT','HOSPITAL') AND s.current_bed_id IS NOT NULL")) {
+            Customer c = new Customer();
+            c.setId(((Number) row.get("id")).intValue());
+            c.setCustomerName(String.valueOf(row.get("customer_name")));
+            occupantByBed.put(((Number) row.get("bed_id")).intValue(), c);
         }
         int free = 0, occupied = 0, out = 0, maintenance = 0, cleaning = 0, disabled = 0;
         Map<Integer, Room> roomByNo = new HashMap<>();
@@ -165,11 +177,11 @@ public class BedService {
             throw new BusinessException(400, "房间号不能为空");
         }
         return bedMapper.selectList(new LambdaQueryWrapper<Bed>()
-                .eq(Bed::getRoomNo, roomNo)
-                .eq(Bed::getBedStatus, 1)
-                .eq(Bed::getServiceStatus, "NORMAL")
-                .eq(Bed::getIsActive, 1)
-                .orderByAsc(Bed::getBedNo));
+                        .eq(Bed::getRoomNo, roomNo)
+                        .orderByAsc(Bed::getBedNo))
+                .stream()
+                .filter(b -> bedStateService.isAvailable(b.getId()))
+                .collect(Collectors.toList());
     }
 
     /**
@@ -217,6 +229,11 @@ public class BedService {
         if (details.getStartDate() != null && endDate.isBefore(details.getStartDate())) {
             throw new BusinessException(400, "床位使用结束时间不能早于开始时间");
         }
+        String status = jdbc.queryForObject("SELECT COALESCE(status, 'ENDED') FROM beddetails WHERE id = ?", String.class, id);
+        if ("ENDED".equals(status)) throw new BusinessException(400, "历史床位占用记录不可修改");
+        if (!"ACTIVE".equals(status)) throw new BusinessException(400, "预约中的床位请通过预约入住或取消预约办理");
+        if (endDate.isBefore(LocalDate.now())) throw new BusinessException(400, "在住床位的结束时间不能早于今天，如已离院请办理退住");
+        stayService.syncCheckoutDate(details.getCustomerId(), endDate);
         details.setEndDate(endDate);
         bedDetailsMapper.updateById(details);
         List<BedDetails> single = new ArrayList<>();
@@ -233,52 +250,28 @@ public class BedService {
         if (customerId == null || newBedId == null) {
             throw new BusinessException(400, "客户和床位不能为空");
         }
-        Customer customer = customerService.getActiveCustomer(customerId);
+        customerService.getActiveCustomer(customerId);
         Bed newBed = bedMapper.selectById(newBedId);
         if (newBed == null) {
             throw new BusinessException(400, "新床位不存在");
         }
-        if (!bedOpsService.isAvailable(newBed)) {
-            throw new BusinessException(400, "只能调换到空闲可用（非维修、非消毒、非停用）的床位");
-        }
-        if (Objects.equals(customer.getBedId(), newBedId)) {
+        java.util.Map<String, Object> stay = stayService.requireInResidence(customerId);
+        Long stayId = ((Number) stay.get("id")).longValue();
+        Integer oldBedId = stay.get("current_bed_id") == null ? null : ((Number) stay.get("current_bed_id")).intValue();
+        if (Objects.equals(oldBedId, newBedId)) {
             throw new BusinessException(400, "新床位不能与当前床位相同");
         }
-        LocalDate today = LocalDate.now();
-        Bed oldBed = customer.getBedId() == null ? null : bedMapper.selectById(customer.getBedId());
-
+        // 统一由入住周期服务完成：性别政策/可用性校验、旧床释放入待清洁、新床占用、占用记录与客户同步
+        stayService.onBedChanged(stayId, newBedId, "床位调换");
         List<BedDetails> activeDetails = customerService.getActiveBedDetails(customerId);
-        for (BedDetails d : activeDetails) {
-            d.setIsDeleted(1);
-            d.setEndDate(today);
-            bedDetailsMapper.updateById(d);
+        if (activeDetails.isEmpty()) {
+            throw new BusinessException(500, "床位调换后未找到生效的占用记录");
         }
-        if (oldBed != null) {
-            bedOpsService.releaseBedAfterLeaving(oldBed.getId(), false, "床位调换释放旧床位");
-        }
-        newBed.setBedStatus(2);
-        bedMapper.updateById(newBed);
-
-        BedDetails details = new BedDetails();
-        details.setStartDate(today);
-        details.setEndDate(customer.getExpirationDate());
-        details.setBedDetails("606#" + newBed.getBedNo());
-        details.setCustomerId(customerId);
-        details.setBedId(newBedId);
-        details.setIsDeleted(0);
-        bedDetailsMapper.insert(details);
-
-        LambdaUpdateWrapper<Customer> update = new LambdaUpdateWrapper<Customer>()
-                .eq(Customer::getId, customerId)
-                .set(Customer::getRoomNo, String.valueOf(newBed.getRoomNo()))
-                .set(Customer::getBedId, newBedId)
-                .set(Customer::getBuildingNo, "606");
-        customerMapper.update(null, update);
-
+        BedDetails latest = activeDetails.get(0);
         List<BedDetails> single = new ArrayList<>();
-        single.add(details);
+        single.add(latest);
         enrichBedDetails(single);
-        return details;
+        return latest;
     }
 
     private List<Map<String, Object>> jdbcTypeRows() {

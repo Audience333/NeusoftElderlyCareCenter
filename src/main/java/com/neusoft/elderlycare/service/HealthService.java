@@ -52,11 +52,19 @@ public class HealthService {
     private final CustomerService customerService;
     private final NurseService nurseService;
     private final BedOpsService bedOpsService;
+    private final StayService stayService;
+    private final BedStateService bedStateService;
+    private final CareExecutionService careExecutionService;
+    private final CheckoutService checkoutService;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     public HealthService(CustomerMapper customerMapper, BedMapper bedMapper, UserMapper userMapper,
                          CustomerNurseItemMapper customerNurseItemMapper, NurseRecordMapper nurseRecordMapper,
                          OutwardMapper outwardMapper, BackdownMapper backdownMapper,
-                         CustomerService customerService, NurseService nurseService, BedOpsService bedOpsService) {
+                         CustomerService customerService, NurseService nurseService, BedOpsService bedOpsService,
+                         StayService stayService, BedStateService bedStateService,
+                         CareExecutionService careExecutionService, CheckoutService checkoutService,
+                         org.springframework.jdbc.core.JdbcTemplate jdbc) {
         this.customerMapper = customerMapper;
         this.bedMapper = bedMapper;
         this.userMapper = userMapper;
@@ -67,6 +75,11 @@ public class HealthService {
         this.customerService = customerService;
         this.nurseService = nurseService;
         this.bedOpsService = bedOpsService;
+        this.stayService = stayService;
+        this.bedStateService = bedStateService;
+        this.careExecutionService = careExecutionService;
+        this.checkoutService = checkoutService;
+        this.jdbc = jdbc;
     }
 
     private boolean active(Integer deleted) {
@@ -78,6 +91,7 @@ public class HealthService {
         if (!Objects.equals(customer.getUserId(), workerId)) {
             throw new BusinessException(403, "该客户不在您的服务范围内");
         }
+        stayService.requireInHouse(customerId);
         return customer;
     }
 
@@ -97,7 +111,8 @@ public class HealthService {
     public List<Customer> listOwnCustomers(Integer workerId, String name) {
         LambdaQueryWrapper<Customer> lw = new LambdaQueryWrapper<Customer>()
                 .eq(Customer::getIsDeleted, 0)
-                .eq(Customer::getUserId, workerId);
+                .eq(Customer::getUserId, workerId)
+                .inSql(Customer::getId, "SELECT customer_id FROM stay WHERE status IN ('IN_RESIDENCE','OUT','HOSPITAL')");
         if (StringUtils.hasText(name)) {
             lw.like(Customer::getCustomerName, name.trim());
         }
@@ -114,60 +129,8 @@ public class HealthService {
 
     @Transactional
     public NurseRecord addNurseRecord(Integer workerId, NurseRecordRequest req) {
-        if (req == null || req.getCustomerId() == null) {
-            throw new BusinessException(400, "请选择客户");
-        }
-        verifyOwnCustomer(workerId, req.getCustomerId());
-        int count = req.getNursingCount() == null ? 1 : req.getNursingCount();
-        if (count <= 0) {
-            throw new BusinessException(400, "护理数量必须大于0");
-        }
-        LocalDateTime nursingTime = req.getNursingTime() == null ? LocalDateTime.now() : req.getNursingTime();
-        CustomerNurseItem target = null;
-        if (req.getCustomerNurseItemId() != null) {
-            target = customerNurseItemMapper.selectById(req.getCustomerNurseItemId());
-            if (target == null || !active(target.getIsDeleted())
-                    || !Objects.equals(target.getCustomerId(), req.getCustomerId())) {
-                throw new BusinessException(400, "客户护理项目不存在或已移除");
-            }
-            if (req.getItemId() == null) {
-                req.setItemId(target.getItemId());
-            } else if (!Objects.equals(target.getItemId(), req.getItemId())) {
-                throw new BusinessException(400, "护理项目与客户护理记录不匹配");
-            }
-        } else {
-            if (req.getItemId() == null) {
-                throw new BusinessException(400, "请选择护理项目");
-            }
-            List<CustomerNurseItem> items = customerNurseItemMapper.selectList(new LambdaQueryWrapper<CustomerNurseItem>()
-                    .eq(CustomerNurseItem::getCustomerId, req.getCustomerId())
-                    .eq(CustomerNurseItem::getItemId, req.getItemId())
-                    .and(w -> w.isNull(CustomerNurseItem::getIsDeleted).or().eq(CustomerNurseItem::getIsDeleted, 0))
-                    .orderByDesc(CustomerNurseItem::getId));
-            if (items.isEmpty()) {
-                throw new BusinessException(400, "该客户未购买此护理项目，无法进行护理");
-            }
-            target = items.get(0);
-        }
-        NurseRecord record = new NurseRecord();
-        record.setIsDeleted(0);
-        record.setCustomerId(req.getCustomerId());
-        record.setItemId(req.getItemId());
-        record.setNursingTime(nursingTime);
-        record.setNursingContent(req.getNursingContent());
-        record.setNursingCount(count);
-        record.setUserId(workerId);
-        nurseRecordMapper.insert(record);
-
-        // 生成护理记录的同时更新客户该项目的剩余护理数量
-        int remaining = (target.getNurseNumber() == null ? 0 : target.getNurseNumber()) - count;
-        target.setNurseNumber(remaining);
-        customerNurseItemMapper.updateById(target);
-
-        List<NurseRecord> single = new ArrayList<>();
-        single.add(record);
-        nurseService.enrichNurseRecords(single);
-        return record;
+        // 统一执行服务：校验在住状态、有效期、剩余次数、执行频次，并扣减权益、写入权益快照关联
+        return careExecutionService.executeForWorker(workerId, req);
     }
 
     public List<NurseRecord> listOwnNurseRecords(Integer workerId, Integer customerId, String customerName) {
@@ -204,8 +167,9 @@ public class HealthService {
             throw new BusinessException(404, "护理记录不存在或已移除");
         }
         verifyOwnCustomer(workerId, record.getCustomerId());
-        record.setIsDeleted(1);
-        nurseRecordMapper.updateById(record);
+        // 作废并返还已扣次数，保留作废痕迹（不物理删除、不静默改 is_deleted）
+        UserContext.LoginUser op = UserContext.require();
+        careExecutionService.voidRecord(recordId, "健康管家撤回护理记录", op.getNickname(), workerId);
     }
 
     // ===================== 健康管家：外出申请 =====================
@@ -238,6 +202,10 @@ public class HealthService {
             throw new BusinessException(400, "请选择申请外出的客户");
         }
         verifyOwnCustomer(workerId, req.getCustomerId());
+        java.util.Map<String, Object> outStay = stayService.requireInResidence(req.getCustomerId());
+        Long pendingOut = outwardMapper.selectCount(new LambdaQueryWrapper<Outward>()
+                .eq(Outward::getCustomerId, req.getCustomerId()).eq(Outward::getIsDeleted, 0).eq(Outward::getAuditStatus, 0));
+        if (pendingOut != null && pendingOut > 0) throw new BusinessException(400, "该客户已有待审批的外出申请，请勿重复提交");
         if (!StringUtils.hasText(req.getOutgoingReason())) {
             throw new BusinessException(400, "外出事由不能为空");
         }
@@ -250,6 +218,8 @@ public class HealthService {
         Outward outward = new Outward();
         outward.setIsDeleted(0);
         outward.setCustomerId(req.getCustomerId());
+        outward.setStayId(((Number) outStay.get("id")).longValue());
+        outward.setEffectiveDate(req.getOutgoingTime().isBefore(LocalDate.now()) ? LocalDate.now() : req.getOutgoingTime());
         outward.setOutgoingReason(req.getOutgoingReason().trim());
         outward.setOutgoingTime(req.getOutgoingTime());
         outward.setExpectedReturnTime(req.getExpectedReturnTime());
@@ -280,21 +250,27 @@ public class HealthService {
             throw new BusinessException(404, "外出申请不存在");
         }
         Customer customer = verifyOwnCustomer(workerId, outward.getCustomerId());
+        if (!Integer.valueOf(1).equals(outward.getAuditStatus()) || outward.getExecutedAt() == null) {
+            throw new BusinessException(400, "只有已审批通过且已生效的外出申请才能登记回院");
+        }
+        if (outward.getActualReturnTime() != null) {
+            throw new BusinessException(400, "该外出申请已登记回院，请勿重复提交");
+        }
         LocalDate returnTime = actualReturnTime == null ? LocalDate.now() : actualReturnTime;
         if (outward.getOutgoingTime() != null && returnTime.isBefore(outward.getOutgoingTime())) {
             throw new BusinessException(400, "实际回院时间不能早于外出时间");
         }
+        if (returnTime.isAfter(LocalDate.now())) {
+            throw new BusinessException(400, "实际回院时间不能晚于今天");
+        }
+        java.util.Map<String, Object> stay = stayService.requireInHouse(outward.getCustomerId());
+        String stayStatus = String.valueOf(stay.get("status"));
+        if (!StayService.OUT.equals(stayStatus) && !StayService.HOSPITAL.equals(stayStatus)) {
+            throw new BusinessException(400, "客户当前并非外出/住院状态，无法登记回院");
+        }
         outward.setActualReturnTime(returnTime);
         outwardMapper.updateById(outward);
-        // 已审批通过的外出申请，登记回院后床位恢复为“有人”
-        if (Integer.valueOf(1).equals(outward.getAuditStatus()) && customer.getBedId() != null) {
-            Bed bed = bedMapper.selectById(customer.getBedId());
-            if (bed != null && Integer.valueOf(3).equals(bed.getBedStatus())) {
-                bed.setBedStatus(2);
-                bedMapper.updateById(bed);
-            }
-        }
-        bedOpsService.markReturn(outward.getCustomerId());
+        stayService.markReturn(((Number) stay.get("id")).longValue(), "回院登记（外出单#" + outwardId + "）");
         bedOpsService.notifyFamily(outward.getCustomerId(), "回院通知", "老人已回院",
                 "老人【" + customer.getCustomerName() + "】已登记回院，床位恢复使用。");
         List<Outward> single = new ArrayList<>();
@@ -323,6 +299,10 @@ public class HealthService {
             throw new BusinessException(400, "请选择申请退住的客户");
         }
         verifyOwnCustomer(workerId, req.getCustomerId());
+        java.util.Map<String, Object> downStay = stayService.requireInHouse(req.getCustomerId());
+        Long pendingDown = backdownMapper.selectCount(new LambdaQueryWrapper<Backdown>()
+                .eq(Backdown::getCustomerId, req.getCustomerId()).eq(Backdown::getIsDeleted, 0).eq(Backdown::getAuditStatus, 0));
+        if (pendingDown != null && pendingDown > 0) throw new BusinessException(400, "该客户已有待审批的退住/保留床位申请，请勿重复提交");
         if (req.getRetreatType() == null || req.getRetreatType() < 0 || req.getRetreatType() > 2) {
             throw new BusinessException(400, "请选择正确的退住类型");
         }
@@ -335,6 +315,8 @@ public class HealthService {
         Backdown backdown = new Backdown();
         backdown.setIsDeleted(0);
         backdown.setCustomerId(req.getCustomerId());
+        backdown.setStayId(((Number) downStay.get("id")).longValue());
+        backdown.setEffectiveDate(req.getRetreatTime().isBefore(LocalDate.now()) ? LocalDate.now() : req.getRetreatTime());
         backdown.setRetreatType(req.getRetreatType());
         backdown.setRetreatReason(req.getRetreatReason().trim());
         backdown.setRetreatTime(req.getRetreatTime());
@@ -380,23 +362,60 @@ public class HealthService {
             throw new BusinessException(400, "该退住申请已审批，不能重复审批");
         }
         UserContext.LoginUser operator = UserContext.require();
+        String operatorName = StringUtils.hasText(operator.getNickname()) ? operator.getNickname() : operator.getUsername();
+        if (Integer.valueOf(1).equals(auditStatus)) {
+            java.util.Map<String, Object> stay = stayService.findInHouseStay(backdown.getCustomerId());
+            if (stay == null) throw new BusinessException(400, "该客户当前不在住，无法审批退住/保留床位申请");
+            LocalDate eff = backdown.getRetreatTime() == null || backdown.getRetreatTime().isBefore(LocalDate.now()) ? LocalDate.now() : backdown.getRetreatTime();
+            backdown.setEffectiveDate(eff);
+            if (backdown.getStayId() == null) backdown.setStayId(((Number) stay.get("id")).longValue());
+        }
         backdown.setAuditStatus(auditStatus);
-        backdown.setAuditPerson(StringUtils.hasText(operator.getNickname()) ? operator.getNickname() : operator.getUsername());
+        backdown.setAuditPerson(operatorName);
         backdown.setAuditTime(LocalDate.now());
         backdownMapper.updateById(backdown);
+        if (Integer.valueOf(1).equals(auditStatus) && backdown.getEffectiveDate() != null && !backdown.getEffectiveDate().isAfter(LocalDate.now())) {
+            executeBackdown(backdown, operatorName);
+        }
+        Backdown latest = backdownMapper.selectById(id);
+        List<Backdown> single = new ArrayList<>();
+        single.add(latest);
+        enrichBackdowns(single);
+        return latest;
+    }
 
-        // 正常退住、死亡退住审核通过后，当前床位状态改为空闲；保留床位不变
-        if (Integer.valueOf(1).equals(auditStatus)
-                && (Integer.valueOf(0).equals(backdown.getRetreatType()) || Integer.valueOf(1).equals(backdown.getRetreatType()))) {
-            Customer customer = customerMapper.selectById(backdown.getCustomerId());
-            if (customer != null && active(customer.getIsDeleted())) {
-                bedOpsService.finalizeDeparture(backdown.getCustomerId(), backdown.getRetreatType(), customer.getBedId());
+    /**
+     * 退住申请生效执行（审批当日或到期调度调用）：正常/死亡退住生成结算单并关闭入住周期；保留床位生成锁床记录。
+     * 幂等：executed_at 非空直接返回。
+     */
+    @Transactional
+    public void executeBackdown(Backdown backdown, String operatorName) {
+        if (backdown == null || backdown.getExecutedAt() != null) return;
+        LocalDate eff = backdown.getEffectiveDate() == null ? LocalDate.now() : backdown.getEffectiveDate();
+        java.util.Map<String, Object> stay = stayService.findInHouseStay(backdown.getCustomerId());
+        int retreatType = backdown.getRetreatType() == null ? 0 : backdown.getRetreatType();
+        if (stay != null) {
+            Long stayId = ((Number) stay.get("id")).longValue();
+            if (retreatType == 2) {
+                LocalDate end = eff.plusDays(30);
+                Integer bedId = stay.get("current_bed_id") == null ? null : ((Number) stay.get("current_bed_id")).intValue();
+                Integer holdCount = jdbc.queryForObject("SELECT COUNT(*) FROM bed_hold WHERE stay_id = ? AND status = '生效中'", Integer.class, stayId);
+                if (holdCount == null || holdCount == 0) {
+                    jdbc.update("INSERT INTO bed_hold(customer_id, bed_id, hold_type, start_date, end_date, fee, status, remark, stay_id, created_by) VALUES(?,?,?,?,?,?, '生效中', ?, ?, ?)",
+                            backdown.getCustomerId(), bedId, "保留床位", eff, end, java.math.BigDecimal.ZERO,
+                            "退住申请(保留床位)#" + backdown.getId() + " 自动生成，默认保留30天", stayId, UserContext.getUserId());
+                    if (bedId != null) jdbc.update("UPDATE bed SET bed_status = 3 WHERE id = ? AND current_stay_id = ?", bedId, stayId);
+                }
+                stayService.logStay(stayId, String.valueOf(stay.get("status")), String.valueOf(stay.get("status")), "保留床位生效至 " + end + "（申请#" + backdown.getId() + "）");
+                bedOpsService.notifyFamily(backdown.getCustomerId(), "床位保留", "保留床位已生效", "老人床位已保留至 " + end + "，到期前请确认续费或办理退住。");
+            } else {
+                checkoutService.startSettlement(stayId, backdown.getId(), retreatType, eff,
+                        backdown.getRetreatReason() == null ? "退住" : backdown.getRetreatReason());
             }
         }
-        List<Backdown> single = new ArrayList<>();
-        single.add(backdown);
-        enrichBackdowns(single);
-        return backdown;
+        backdown.setExecutedAt(LocalDateTime.now());
+        backdown.setExecutedBy(operatorName == null ? "系统" : operatorName);
+        backdownMapper.updateById(backdown);
     }
 
     public List<Outward> listAllOutwards(String customerName) {
@@ -428,29 +447,46 @@ public class HealthService {
             throw new BusinessException(400, "该外出申请已审批，不能重复审批");
         }
         UserContext.LoginUser operator = UserContext.require();
+        String operatorName = StringUtils.hasText(operator.getNickname()) ? operator.getNickname() : operator.getUsername();
+        if (Integer.valueOf(1).equals(auditStatus)) {
+            java.util.Map<String, Object> stay = stayService.findInHouseStay(outward.getCustomerId());
+            if (stay == null) throw new BusinessException(400, "该客户当前不在住，无法审批外出申请");
+            if (!StayService.IN_RESIDENCE.equals(String.valueOf(stay.get("status")))) {
+                throw new BusinessException(400, "该客户当前已是外出/住院状态，不能重复审批外出");
+            }
+            LocalDate eff = outward.getOutgoingTime() == null || outward.getOutgoingTime().isBefore(LocalDate.now()) ? LocalDate.now() : outward.getOutgoingTime();
+            outward.setEffectiveDate(eff);
+            if (outward.getStayId() == null) outward.setStayId(((Number) stay.get("id")).longValue());
+        }
         outward.setAuditStatus(auditStatus);
-        outward.setAuditPerson(StringUtils.hasText(operator.getNickname()) ? operator.getNickname() : operator.getUsername());
+        outward.setAuditPerson(operatorName);
         outward.setAuditTime(LocalDate.now());
         outwardMapper.updateById(outward);
-
-        // 外出申请审核通过后，当前床位状态改为“外出”
-        if (Integer.valueOf(1).equals(auditStatus)) {
-            Customer customer = customerMapper.selectById(outward.getCustomerId());
-            if (customer != null && active(customer.getIsDeleted()) && customer.getBedId() != null) {
-                Bed bed = bedMapper.selectById(customer.getBedId());
-                if (bed != null) {
-                    bed.setBedStatus(3);
-                    bedMapper.updateById(bed);
-                }
-                bedOpsService.markOutwardStart(outward.getCustomerId(), outward.getOutType());
-                bedOpsService.notifyFamily(outward.getCustomerId(), "外出通知", "外出申请已通过",
-                        "老人【" + customer.getCustomerName() + "】的外出申请已审核通过，请留意预计回院时间并及时登记回院。");
-            }
+        if (Integer.valueOf(1).equals(auditStatus) && outward.getEffectiveDate() != null && !outward.getEffectiveDate().isAfter(LocalDate.now())) {
+            executeOutward(outward, operatorName);
         }
+        Outward latest = outwardMapper.selectById(id);
         List<Outward> single = new ArrayList<>();
-        single.add(outward);
+        single.add(latest);
         enrichOutwards(single);
-        return outward;
+        return latest;
+    }
+
+    /** 外出审批通过后的生效执行（审批当日或到期调度调用） */
+    @Transactional
+    public void executeOutward(Outward outward, String operatorName) {
+        if (outward == null || outward.getExecutedAt() != null) return;
+        java.util.Map<String, Object> stay = stayService.findInHouseStay(outward.getCustomerId());
+        if (stay != null && StayService.IN_RESIDENCE.equals(String.valueOf(stay.get("status")))) {
+            stayService.markOut(((Number) stay.get("id")).longValue(), outward.getOutType(), "外出申请生效（#" + outward.getId() + "）");
+            List<Map<String, Object>> customers = jdbc.queryForList("SELECT customer_name FROM customer WHERE id = ?", outward.getCustomerId());
+            String name = customers.isEmpty() ? "" : String.valueOf(customers.get(0).get("customer_name"));
+            bedOpsService.notifyFamily(outward.getCustomerId(), "外出通知", "外出申请已生效",
+                    "老人【" + name + "】的外出申请已审核通过并生效，请留意预计回院时间并及时登记回院。");
+        }
+        outward.setExecutedAt(LocalDateTime.now());
+        outward.setExecutedBy(operatorName == null ? "系统" : operatorName);
+        outwardMapper.updateById(outward);
     }
 
     private void validateAuditStatus(Integer auditStatus) {
@@ -551,7 +587,8 @@ public class HealthService {
         verifyWorker(workerId);
         LambdaQueryWrapper<Customer> lw = new LambdaQueryWrapper<Customer>()
                 .eq(Customer::getIsDeleted, 0)
-                .eq(Customer::getUserId, workerId);
+                .eq(Customer::getUserId, workerId)
+                .inSql(Customer::getId, "SELECT customer_id FROM stay WHERE status IN ('IN_RESIDENCE','OUT','HOSPITAL')");
         if (StringUtils.hasText(name)) {
             lw.like(Customer::getCustomerName, name.trim());
         }
@@ -564,6 +601,7 @@ public class HealthService {
     public List<Customer> listUnassignedCustomers(String name) {
         LambdaQueryWrapper<Customer> lw = new LambdaQueryWrapper<Customer>()
                 .eq(Customer::getIsDeleted, 0)
+                .inSql(Customer::getId, "SELECT customer_id FROM stay WHERE status IN ('RESERVED','IN_RESIDENCE','OUT','HOSPITAL')")
                 .and(w -> w.isNull(Customer::getUserId).or().eq(Customer::getUserId, -1).or().eq(Customer::getUserId, 0));
         if (StringUtils.hasText(name)) {
             lw.like(Customer::getCustomerName, name.trim());
@@ -585,13 +623,12 @@ public class HealthService {
                 continue;
             }
             Customer customer = customerService.getActiveCustomer(customerId);
+            stayService.requireInHouse(customerId);
             Integer currentWorker = customer.getUserId();
             if (currentWorker != null && currentWorker != -1 && currentWorker != 0) {
                 throw new BusinessException(400, "客户【" + customer.getCustomerName() + "】已有健康管家，请先移除后再设置");
             }
-            customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
-                    .eq(Customer::getId, customerId)
-                    .set(Customer::getUserId, workerId));
+            stayService.syncWorker(customerId, workerId);
         }
         return listWorkerCustomers(workerId, null);
     }
@@ -603,9 +640,7 @@ public class HealthService {
             throw new BusinessException(400, "该客户不是此健康管家的服务对象");
         }
         // 仅解除服务关系，不影响客户已有的护理记录
-        customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
-                .eq(Customer::getId, customerId)
-                .set(Customer::getUserId, -1));
+        stayService.syncWorker(customerId, -1);
         return listWorkerCustomers(workerId, null);
     }
 }

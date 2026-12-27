@@ -32,18 +32,27 @@ public class CustomerController {
 
     private final CustomerService customerService;
     private final HealthService healthService;
+    private final com.neusoft.elderlycare.service.CheckoutService checkoutService;
 
-    public CustomerController(CustomerService customerService, HealthService healthService) {
+    public CustomerController(CustomerService customerService, HealthService healthService,
+                              com.neusoft.elderlycare.service.CheckoutService checkoutService) {
         this.customerService = customerService;
         this.healthService = healthService;
+        this.checkoutService = checkoutService;
     }
 
     // ===================== 入住登记 / 客户信息 =====================
 
     @GetMapping("/customers")
     public Result<List<Customer>> listCustomers(@RequestParam(required = false) String name,
-                                                @RequestParam(required = false) Integer type) {
-        return Result.ok(customerService.listCustomers(name, type));
+                                                @RequestParam(required = false) Integer type,
+                                                @RequestParam(required = false) String scope) {
+        return Result.ok(customerService.listCustomers(name, type, scope));
+    }
+
+    @GetMapping("/settlements")
+    public Result<List<java.util.Map<String, Object>>> settlements(@RequestParam(required = false) String status) {
+        return Result.ok(checkoutService.listSettlements(status));
     }
 
     @GetMapping("/customers/{id}")

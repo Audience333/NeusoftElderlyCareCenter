@@ -56,7 +56,8 @@
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item disabled>账号：{{ user.username }}</el-dropdown-item>
-                <el-dropdown-item divided command="logout" :icon="SwitchButton">退出登录</el-dropdown-item>
+                <el-dropdown-item divided command="password" :icon="Key">修改密码</el-dropdown-item>
+                <el-dropdown-item command="logout" :icon="SwitchButton">退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -66,15 +67,31 @@
         <router-view />
       </main>
     </section>
+
+    <el-dialog v-model="pwdVisible" :title="pwdForced ? '首次登录/密码已重置，请修改密码' : '修改密码'" width="420px"
+               :close-on-click-modal="!pwdForced" :close-on-press-escape="!pwdForced" :show-close="!pwdForced">
+      <el-alert v-if="pwdForced" type="warning" :closable="false" show-icon style="margin-bottom: 14px"
+                title="为保障账号安全，请先修改初始密码后再继续使用系统" />
+      <el-form :model="pwdForm" label-width="90px">
+        <el-form-item label="原密码"><el-input v-model="pwdForm.oldPassword" type="password" show-password /></el-form-item>
+        <el-form-item label="新密码"><el-input v-model="pwdForm.newPassword" type="password" show-password placeholder="至少 8 位，包含字母和数字" /></el-form-item>
+        <el-form-item label="确认新密码"><el-input v-model="pwdForm.confirm" type="password" show-password /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="closePwdDialog">取消</el-button>
+        <el-button type="primary" :loading="pwdSaving" @click="submitPassword">确认修改</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useStore } from 'vuex'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { OfficeBuilding, UserFilled, ArrowDown, SwitchButton, Menu } from '@element-plus/icons-vue'
+import { OfficeBuilding, UserFilled, ArrowDown, SwitchButton, Menu, Key } from '@element-plus/icons-vue'
+import { post } from '../api/request'
 
 const route = useRoute()
 const router = useRouter()
@@ -90,7 +107,7 @@ const supportedPaths = new Set([
   '/health/dailyNurse', '/user/listUser',
   '/nurse/workbench', '/director/dashboard', '/reception/workbench',
   '/diet/manage', '/finance/bills', '/assessor/workbench', '/pharmacist/workbench', '/audit/workbench', '/volunteer/activities',
-  '/ops/center'
+  '/ops/center', '/medication/center'
 ])
 
 const visibleMenus = computed(() => {
@@ -104,7 +121,50 @@ const visibleMenus = computed(() => {
 
 const openMenus = computed(() => visibleMenus.value.map((menu) => String(menu.id)))
 
+const pwdVisible = ref(false)
+const pwdForced = ref(false)
+const pwdSaving = ref(false)
+const pwdForm = reactive({ oldPassword: '', newPassword: '', confirm: '' })
+
+const openPasswordDialog = (forced = false) => {
+  pwdForced.value = forced
+  pwdForm.oldPassword = ''
+  pwdForm.newPassword = ''
+  pwdForm.confirm = ''
+  pwdVisible.value = true
+}
+
+const closePwdDialog = () => {
+  if (pwdForced.value) {
+    ElMessage.warning('请先修改初始密码')
+    return
+  }
+  pwdVisible.value = false
+}
+
+const submitPassword = async () => {
+  if (!pwdForm.oldPassword || !pwdForm.newPassword) return ElMessage.warning('请填写原密码和新密码')
+  if (!/^(?=.*[A-Za-z])(?=.*\d).{8,}$/.test(pwdForm.newPassword)) return ElMessage.warning('新密码至少 8 位，且需同时包含字母和数字')
+  if (pwdForm.newPassword !== pwdForm.confirm) return ElMessage.warning('两次输入的新密码不一致')
+  pwdSaving.value = true
+  try {
+    await post('/auth/change-password', { oldPassword: pwdForm.oldPassword, newPassword: pwdForm.newPassword })
+    ElMessage.success('密码修改成功')
+    pwdVisible.value = false
+    pwdForced.value = false
+    await store.dispatch('fetchMe').catch(() => {})
+  } catch (e) {
+    // 错误提示由请求拦截器统一处理
+  } finally {
+    pwdSaving.value = false
+  }
+}
+
 const handleCommand = (command) => {
+  if (command === 'password') {
+    openPasswordDialog(false)
+    return
+  }
   if (command !== 'logout') return
   ElMessageBox.confirm('确定要退出登录吗？', '提示', {
     confirmButtonText: '确定',
@@ -118,7 +178,9 @@ const handleCommand = (command) => {
 }
 
 onMounted(() => {
-  store.dispatch('fetchMe').catch(() => {})
+  store.dispatch('fetchMe').then((data) => {
+    if (data && data.mustChangePassword) openPasswordDialog(true)
+  }).catch(() => {})
 })
 </script>
 

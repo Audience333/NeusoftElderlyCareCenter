@@ -25,7 +25,7 @@ public class ActivityService {
     public List<Map<String, Object>> customerOptions() {
         return RowUtil.normalize(jdbc.queryForList(
                 "SELECT c.id, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo " +
-                        "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 ORDER BY c.id"));
+                        "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL')) ORDER BY c.id"));
     }
 
     public List<Map<String, Object>> listActivities() {
@@ -94,7 +94,7 @@ public class ActivityService {
             throw new BusinessException(400, "请选择参与活动的老人");
         }
         findActivity(activityId);
-        Integer customerCount = jdbc.queryForObject("SELECT COUNT(*) FROM customer WHERE id = ? AND is_deleted = 0", Integer.class, customerId);
+        Integer customerCount = jdbc.queryForObject("SELECT COUNT(*) FROM stay WHERE customer_id = ? AND status IN ('IN_RESIDENCE','OUT','HOSPITAL')", Integer.class, customerId);
         if (customerCount == null || customerCount == 0) {
             throw new BusinessException(404, "客户不存在或已删除");
         }

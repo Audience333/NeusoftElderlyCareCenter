@@ -28,6 +28,11 @@ public class Backdown {
     private String auditPerson;
     @TableField("audittime")
     private LocalDate auditTime;
+    private Long stayId;
+    private LocalDate effectiveDate;
+    private java.time.LocalDateTime executedAt;
+    private String executedBy;
+    private String cancelReason;
 
     @TableField(exist = false)
     private String customerName;

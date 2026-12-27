@@ -59,7 +59,8 @@ public class OpsInsightService {
         for (Map<String, Object> r : RowUtil.normalize(jdbc.queryForList(
                 "SELECT i.id, i.customer_id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, i.isolation_type AS isolationType, i.end_date AS endDate " +
                         "FROM isolation_assessment i JOIN customer c ON c.id = i.customer_id LEFT JOIN bed b ON b.id = c.bed_id " +
-                        "WHERE i.status = '隔离中' AND i.end_date IS NOT NULL AND i.end_date <= DATE_ADD(CURDATE(), INTERVAL 1 DAY)"))) {
+                        "WHERE i.status = '隔离中' AND i.end_date IS NOT NULL AND i.end_date <= DATE_ADD(CURDATE(), INTERVAL 1 DAY) " +
+                        "AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL'))"))) {
             list.add(alert(seq++, "warning", "感染控制", "隔离评估即将到期/已到期：" + r.get("customerName"),
                     "隔离类型：" + r.get("isolationType") + "，计划结束日期：" + r.get("endDate") + "，请及时复评是否解除",
                     r.get("endDate"), r.get("customerName"), r.get("roomNo"), r.get("bedNo")));
@@ -67,7 +68,8 @@ public class OpsInsightService {
         // 5 合同到期
         for (Map<String, Object> r : RowUtil.normalize(jdbc.queryForList(
                 "SELECT c.id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, c.expiration_date AS expirationDate, DATEDIFF(c.expiration_date, CURDATE()) AS daysLeft " +
-                        "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 AND c.expiration_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) ORDER BY c.expiration_date"))) {
+                        "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 AND c.expiration_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) " +
+                        "AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL')) ORDER BY c.expiration_date"))) {
             list.add(alert(seq++, "warning", "合同到期", "合同即将到期：" + r.get("customerName") + "（剩余 " + r.get("daysLeft") + " 天）",
                     "合同到期日：" + r.get("expirationDate") + "，请及时联系家属续签", r.get("expirationDate"), r.get("customerName"), r.get("roomNo"), r.get("bedNo")));
         }
@@ -84,7 +86,8 @@ public class OpsInsightService {
         // 7 外出超期未归
         for (Map<String, Object> r : RowUtil.normalize(jdbc.queryForList(
                 "SELECT o.id, o.customer_id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, o.outgoingreason AS reason, o.expectedreturntime AS expectedReturnTime, DATEDIFF(CURDATE(), o.expectedreturntime) AS overdueDays " +
-                        "FROM outward o JOIN customer c ON c.id = o.customer_id LEFT JOIN bed b ON b.id = c.bed_id WHERE o.is_deleted = 0 AND o.auditstatus = 1 AND o.actualreturntime IS NULL AND o.expectedreturntime < CURDATE() ORDER BY o.expectedreturntime"))) {
+                        "FROM outward o JOIN customer c ON c.id = o.customer_id LEFT JOIN bed b ON b.id = c.bed_id WHERE o.is_deleted = 0 AND o.auditstatus = 1 AND o.executed_at IS NOT NULL AND o.actualreturntime IS NULL AND o.expectedreturntime < CURDATE() " +
+                        "AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('OUT','HOSPITAL')) ORDER BY o.expectedreturntime"))) {
             list.add(alert(seq++, "warning", "外出超期", "外出老人逾期未归：" + r.get("customerName"),
                     "外出事由：" + r.get("reason") + "，预计回院：" + r.get("expectedReturnTime") + "，已逾期 " + r.get("overdueDays") + " 天，请立即联系家属确认",
                     r.get("expectedReturnTime"), r.get("customerName"), r.get("roomNo"), r.get("bedNo")));
@@ -92,7 +95,7 @@ public class OpsInsightService {
         // 8 保留床位到期
         for (Map<String, Object> r : RowUtil.normalize(jdbc.queryForList(
                 "SELECT h.id, h.customer_id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, h.hold_type AS holdType, h.end_date AS endDate, DATEDIFF(h.end_date, CURDATE()) AS daysLeft " +
-                        "FROM bed_hold h JOIN customer c ON c.id = h.customer_id WHERE h.status = '生效中' AND h.end_date <= DATE_ADD(CURDATE(), INTERVAL 3 DAY) ORDER BY h.end_date"))) {
+                        "FROM bed_hold h JOIN customer c ON c.id = h.customer_id WHERE h.status IN ('生效中','已到期') AND h.end_date <= DATE_ADD(CURDATE(), INTERVAL 3 DAY) ORDER BY h.end_date"))) {
             list.add(alert(seq++, "warning", "保留床位", r.get("holdType") + "即将到期：" + r.get("customerName"),
                     "截止日期：" + r.get("endDate") + "（剩余 " + r.get("daysLeft") + " 天），请确认续费保留或释放床位",
                     r.get("endDate"), r.get("customerName"), r.get("roomNo"), null));
@@ -100,7 +103,8 @@ public class OpsInsightService {
         // 9 护理任务逾期
         for (Map<String, Object> r : RowUtil.normalize(jdbc.queryForList(
                 "SELECT t.id, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, t.title, t.assigned_name AS assignedName, t.due_time AS dueTime, TIMESTAMPDIFF(HOUR, t.due_time, NOW()) AS overdueHours " +
-                        "FROM care_task t JOIN customer c ON c.id = t.customer_id LEFT JOIN bed b ON b.id = c.bed_id WHERE t.status = '待执行' AND t.due_time < NOW() ORDER BY t.due_time LIMIT 30"))) {
+                        "FROM care_task t JOIN customer c ON c.id = t.customer_id LEFT JOIN bed b ON b.id = c.bed_id WHERE t.status = '待执行' AND t.due_time < NOW() " +
+                        "AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL')) ORDER BY t.due_time LIMIT 30"))) {
             list.add(alert(seq++, "danger", "护理任务", "护理任务逾期未完成：" + r.get("customerName") + " - " + r.get("title"),
                     "负责人：" + (r.get("assignedName") == null ? "未分配" : r.get("assignedName")) + "，截止时间：" + r.get("dueTime") + "，已逾期 " + r.get("overdueHours") + " 小时",
                     r.get("dueTime"), r.get("customerName"), r.get("roomNo"), r.get("bedNo")));
@@ -109,6 +113,7 @@ public class OpsInsightService {
         for (Map<String, Object> r : RowUtil.normalize(jdbc.queryForList(
                 "SELECT a.customer_id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, a.next_assess_date AS nextAssessDate FROM admission_assessment a " +
                         "JOIN customer c ON c.id = a.customer_id WHERE c.is_deleted = 0 AND a.next_assess_date IS NOT NULL AND a.next_assess_date <= DATE_ADD(CURDATE(), INTERVAL 7 DAY) " +
+                        "AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL')) " +
                         "AND a.id = (SELECT MAX(a2.id) FROM admission_assessment a2 WHERE a2.customer_id = a.customer_id)"))) {
             list.add(alert(seq++, "warning", "护理复评", "护理复评即将到期/已到期：" + r.get("customerName"),
                     "计划复评日期：" + r.get("nextAssessDate"), r.get("nextAssessDate"), r.get("customerName"), r.get("roomNo"), null));
@@ -154,7 +159,8 @@ public class OpsInsightService {
             list.add(alert(seq++, "warning", "审批待办", "退费申请待审批 " + pendingRefunds + " 项", "请院长/运营主管及时审批", null, null, null, null));
         }
         // 15 待签署知情同意
-        Integer pendingConsents = jdbc.queryForObject("SELECT COUNT(*) FROM consent_form WHERE status = '待签署'", Integer.class);
+        Integer pendingConsents = jdbc.queryForObject("SELECT COUNT(*) FROM consent_form cf JOIN customer c ON c.id = cf.customer_id WHERE cf.status = '待签署' AND c.is_deleted = 0 "
+                + "AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL'))", Integer.class);
         if (pendingConsents != null && pendingConsents > 0) {
             list.add(alert(seq++, "info", "知情同意", "待签署知情同意书 " + pendingConsents + " 份", "请前台/社工协助家属完成签署并归档", null, null, null, null));
         }
@@ -208,7 +214,7 @@ public class OpsInsightService {
         result.put("isolation", jdbc.queryForMap(
                 "SELECT (SELECT COUNT(*) FROM room WHERE isolation_level <> 'NONE') AS isolationRooms, " +
                         "(SELECT COUNT(*) FROM isolation_assessment WHERE status = '隔离中') AS activeIsolation, " +
-                        "(SELECT COUNT(*) FROM customer WHERE is_deleted = 0 AND isolation_type IS NOT NULL) AS isolatedCustomers"));
+                        "(SELECT COUNT(*) FROM customer c JOIN stay s ON s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL') WHERE c.is_deleted = 0 AND c.isolation_type IS NOT NULL) AS isolatedCustomers"));
         result.put("isolationByType", RowUtil.normalize(jdbc.queryForList(
                 "SELECT isolation_type AS isolationType, COUNT(*) AS count FROM isolation_assessment WHERE status = '隔离中' GROUP BY isolation_type")));
         result.put("care", jdbc.queryForMap(
@@ -234,8 +240,8 @@ public class OpsInsightService {
                         "(SELECT COUNT(*) FROM backup_record WHERE restore_tested = 1) AS restoreTestedCount"));
         result.put("turnover", RowUtil.normalizeOne(jdbc.queryForMap(
                 "SELECT ROUND(COALESCE(AVG(DATEDIFF(end_date, start_date)),0),1) AS avgStayDays, " +
-                        "(SELECT COUNT(*) FROM customer WHERE is_deleted = 0 AND DATE_FORMAT(checkin_date,'%Y-%m') = DATE_FORMAT(CURDATE(),'%Y-%m')) AS checkinsThisMonth, " +
-                        "(SELECT COUNT(*) FROM backdown WHERE is_deleted = 0 AND auditstatus = 1 AND DATE_FORMAT(retreattime,'%Y-%m') = DATE_FORMAT(CURDATE(),'%Y-%m')) AS checkoutsThisMonth " +
+                        "(SELECT COUNT(*) FROM stay s JOIN customer c ON c.id = s.customer_id AND c.is_deleted = 0 WHERE s.actual_checkin_date IS NOT NULL AND DATE_FORMAT(s.actual_checkin_date,'%Y-%m') = DATE_FORMAT(CURDATE(),'%Y-%m')) AS checkinsThisMonth, " +
+                        "(SELECT COUNT(*) FROM stay WHERE status IN ('DISCHARGED','DEAD') AND actual_checkout_date IS NOT NULL AND DATE_FORMAT(actual_checkout_date,'%Y-%m') = DATE_FORMAT(CURDATE(),'%Y-%m')) AS checkoutsThisMonth " +
                         "FROM beddetails WHERE end_date IS NOT NULL AND is_deleted = 1 AND end_date >= DATE_SUB(CURDATE(), INTERVAL 180 DAY)")));
         result.put("alertCount", alerts().size());
         result.put("predictive", RowUtil.normalize(jdbc.queryForList(

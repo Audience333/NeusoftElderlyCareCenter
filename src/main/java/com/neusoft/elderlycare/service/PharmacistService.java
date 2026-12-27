@@ -60,27 +60,39 @@ public class PharmacistService {
         String manufacturer = text(body.get("manufacturer"));
         String remark = text(body.get("remark"));
         if (id != null) {
-            int affected = jdbc.update("UPDATE medicine SET name=?, spec=?, unit=?, stock=?, min_stock=?, expiry_date=?, is_special=?, manufacturer=?, remark=? WHERE id=? AND is_deleted=0",
-                    name, spec, unit, stock, minStock, expiry, isSpecial, manufacturer, remark, id);
+            // 库存只能通过批次入库/发药/报损流水变动，药品档案编辑不再直接改库存
+            int affected = jdbc.update("UPDATE medicine SET name=?, spec=?, unit=?, min_stock=?, expiry_date=?, is_special=?, manufacturer=?, remark=? WHERE id=? AND is_deleted=0",
+                    name, spec, unit, minStock, expiry, isSpecial, manufacturer, remark, id);
             if (affected == 0) throw new BusinessException(404, "药品不存在");
         } else {
-            jdbc.update("INSERT INTO medicine(name, spec, unit, stock, min_stock, expiry_date, is_special, manufacturer, remark) VALUES(?,?,?,?,?,?,?,?,?)",
-                    name, spec, unit, stock, minStock, expiry, isSpecial, manufacturer, remark);
+            jdbc.update("INSERT INTO medicine(name, spec, unit, stock, min_stock, expiry_date, is_special, manufacturer, remark) VALUES(?,?,?,0,?,?,?,?,?)",
+                    name, spec, unit, minStock, expiry, isSpecial, manufacturer, remark);
             id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
+            if (stock > 0) {
+                LocalDate batchExpiry = expiry == null ? LocalDate.now().plusDays(365) : expiry;
+                jdbc.update("INSERT INTO medicine_batch(medicine_id, batch_no, expiry_date, qty_on_hand) VALUES(?, 'INIT', ?, ?)", id, batchExpiry, stock);
+                Long batchId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
+                jdbc.update("INSERT INTO medicine_stock_txn(batch_id, medicine_id, txn_type, quantity, ref_type, remark) VALUES(?, ?, 'IN', ?, 'INIT', '新建药品初始批次')", batchId, id, stock);
+                jdbc.update("UPDATE medicine SET stock = ? WHERE id = ?", stock, id);
+            }
         }
         final int savedId = id;
         return medicines(null).stream().filter(m -> Integer.valueOf(savedId).equals(m.get("id"))).findFirst().orElse(null);
     }
 
     public void deleteMedicine(Integer id) {
+        Integer activeOrders = jdbc.queryForObject("SELECT COUNT(*) FROM medical_order WHERE medicine_id = ? AND status = 'ACTIVE' AND review_status = 'APPROVED'", Integer.class, id);
+        if (activeOrders != null && activeOrders > 0) throw new BusinessException(400, "该药品仍有执行中的医嘱，不能删除/停用");
+        Integer stock = jdbc.queryForObject("SELECT COALESCE(SUM(qty_on_hand), 0) FROM medicine_batch WHERE medicine_id = ?", Integer.class, id);
+        if (stock != null && stock > 0) throw new BusinessException(400, "该药品仍有库存，请先报损/退库后再删除");
         int affected = jdbc.update("UPDATE medicine SET is_deleted = 1 WHERE id = ?", id);
         if (affected == 0) throw new BusinessException(404, "药品不存在");
     }
 
     public List<Map<String, Object>> customers() {
         return RowUtil.normalize(jdbc.queryForList(
-                "SELECT c.id, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, c.attention AS allergyNote, c.psychosomatic_state AS healthNote " +
-                        "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 ORDER BY c.id"));
+                "SELECT c.id, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, c.attention AS allergyNote, c.psychosomatic_state AS healthNote, s.id AS stayId " +
+                        "FROM customer c JOIN stay s ON s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL') LEFT JOIN bed b ON b.id = s.current_bed_id WHERE c.is_deleted = 0 ORDER BY c.id"));
     }
 
     public List<Map<String, Object>> plans(String customerName, String status) {
@@ -179,12 +191,29 @@ public class PharmacistService {
         Map<String, Object> medicine = jdbc.queryForMap("SELECT * FROM medicine WHERE id = ? AND is_deleted = 0", medicineId);
         int stock = ((Number) medicine.get("stock")).intValue();
         if (stock < quantity) throw new BusinessException(400, "药品库存不足，当前库存 " + stock);
+        LocalDate today = LocalDate.now();
+        LocalDate pStart = parseDate(plan.get("start_date"));
+        LocalDate pEnd = parseDate(plan.get("end_date"));
+        if (pStart != null && today.isBefore(pStart)) throw new BusinessException(400, "用药计划尚未开始，不能发药");
+        if (pEnd != null && today.isAfter(pEnd)) throw new BusinessException(400, "用药计划已结束，请停用或续开医嘱");
+        LocalDate medExpiry = parseDate(medicine.get("expiry_date"));
+        if (medExpiry != null && medExpiry.isBefore(today)) throw new BusinessException(400, "该药品已过期（效期 " + medExpiry + "），禁止发药");
+        UserContext.LoginUser user = UserContext.require();
         String checker = text(body.get("checkerName"));
+        Integer checkerId = body.get("checkerId") == null ? null : Integer.valueOf(String.valueOf(body.get("checkerId")));
+        if (checkerId != null) {
+            if (checkerId.equals(user.getId())) throw new BusinessException(400, "复核人不能是发药人本人");
+            List<String> names = jdbc.queryForList("SELECT nickname FROM `user` WHERE id = ? AND is_deleted = 0", String.class, checkerId);
+            if (names.isEmpty()) throw new BusinessException(400, "复核人账号不存在或已停用");
+            checker = names.get(0);
+        } else if (StringUtils.hasText(checker)) {
+            List<Integer> ids = jdbc.queryForList("SELECT id FROM `user` WHERE nickname = ? AND is_deleted = 0", Integer.class, checker);
+            if (ids.isEmpty() || ids.contains(user.getId())) throw new BusinessException(400, "复核人必须为另一名真实在岗人员（请传复核人账号 checkerId）");
+        }
         if (Integer.valueOf(1).equals(((Number) medicine.get("is_special")).intValue()) && !StringUtils.hasText(checker)) {
-            throw new BusinessException(400, "特殊管理药品需双人复核，请填写复核人姓名");
+            throw new BusinessException(400, "特殊管理药品需双人复核，请选择复核人账号");
         }
         String administerTime = text(body.get("administerTime"));
-        UserContext.LoginUser user = UserContext.require();
         if (StringUtils.hasText(administerTime)) {
             jdbc.update("INSERT INTO medication_record(plan_id, customer_id, medicine_id, quantity, administer_time, administer_by, administer_name, checker_name, status, remark) VALUES(?,?,?,?,?,?,?,?, '已执行', ?)",
                     planId, customerId, medicineId, quantity, administerTime.replace('T', ' '), user.getId(), user.getNickname(), checker, text(body.get("remark")));
@@ -192,8 +221,22 @@ public class PharmacistService {
             jdbc.update("INSERT INTO medication_record(plan_id, customer_id, medicine_id, quantity, administer_time, administer_by, administer_name, checker_name, status, remark) VALUES(?,?,?,?,NOW(),?,?,?, '已执行', ?)",
                     planId, customerId, medicineId, quantity, user.getId(), user.getNickname(), checker, text(body.get("remark")));
         }
-        jdbc.update("UPDATE medicine SET stock = stock - ? WHERE id = ?", quantity, medicineId);
         Integer id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
+        int stockAffected = jdbc.update("UPDATE medicine SET stock = stock - ? WHERE id = ? AND stock >= ?", quantity, medicineId, quantity);
+        if (stockAffected == 0) throw new BusinessException(409, "药品库存不足或已变化，请刷新后重试");
+        // 兼容旧发药入口：同步按 FEFO 扣减未过期批次并记录库存流水，保持批次合计 = medicine.stock
+        int remain = quantity;
+        for (Map<String, Object> batch : jdbc.queryForList("SELECT * FROM medicine_batch WHERE medicine_id = ? AND qty_on_hand > 0 AND expiry_date >= CURDATE() ORDER BY expiry_date, id FOR UPDATE", medicineId)) {
+            if (remain <= 0) break;
+            int have = ((Number) batch.get("qty_on_hand")).intValue();
+            int take = Math.min(remain, have);
+            jdbc.update("UPDATE medicine_batch SET qty_on_hand = qty_on_hand - ? WHERE id = ?", take, batch.get("id"));
+            jdbc.update("INSERT INTO medicine_stock_txn(batch_id, medicine_id, txn_type, quantity, ref_type, operator_id, operator_name, remark) VALUES(?, ?, 'OUT', ?, 'LEGACY_DISPENSE', ?, ?, '旧发药入口扣减')",
+                    batch.get("id"), medicineId, -take, user.getId(), user.getNickname());
+            remain -= take;
+        }
+        if (remain > 0) throw new BusinessException(400, "可用未过期批次库存不足（缺口 " + remain + "），禁止发药");
+        jdbc.update("UPDATE medicine SET stock = (SELECT COALESCE(SUM(qty_on_hand), 0) FROM medicine_batch WHERE medicine_id = ?) WHERE id = ?", medicineId, medicineId);
         return records(null).stream().filter(r -> Integer.valueOf(id).equals(r.get("id"))).findFirst().orElse(null);
     }
 

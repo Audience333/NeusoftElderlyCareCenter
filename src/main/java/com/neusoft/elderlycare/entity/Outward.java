@@ -36,6 +36,11 @@ public class Outward {
     private LocalDate auditTime;
     private String outType;
     private Integer overdueHandled;
+    private Long stayId;
+    private LocalDate effectiveDate;
+    private java.time.LocalDateTime executedAt;
+    private String executedBy;
+    private String cancelReason;
 
     @TableField(exist = false)
     private String customerName;

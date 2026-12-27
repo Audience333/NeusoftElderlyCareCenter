@@ -12,6 +12,7 @@ import com.neusoft.elderlycare.entity.NurseContent;
 import com.neusoft.elderlycare.entity.NurseLevel;
 import com.neusoft.elderlycare.entity.NurseRecord;
 import com.neusoft.elderlycare.service.NurseService;
+import com.neusoft.elderlycare.util.UserContext;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -145,7 +146,7 @@ public class NurseController {
     @PutMapping("/customer-nurse-items/{id}/renew")
     public Result<CustomerNurseItem> renewCustomerNurseItem(@PathVariable Integer id,
                                                             @RequestBody RenewRequest request) {
-        return Result.ok("续费成功", nurseService.renewCustomerNurseItem(id, request));
+        return Result.ok("续费成功，已生成待收款账单", nurseService.renewAndBill(id, request));
     }
 
     @DeleteMapping("/customer-nurse-items/{id}")
@@ -163,8 +164,8 @@ public class NurseController {
     }
 
     @DeleteMapping("/nurse-records/{id}")
-    public Result<Void> deleteNurseRecord(@PathVariable Integer id) {
-        nurseService.deleteNurseRecord(id);
-        return Result.ok("护理记录已移除", null);
+    public Result<Void> deleteNurseRecord(@PathVariable Integer id, @RequestParam(required = false) String reason) {
+        nurseService.deleteNurseRecord(id, reason);
+        return Result.ok("护理记录已作废并返还次数", null);
     }
 }

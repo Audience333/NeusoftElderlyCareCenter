@@ -32,7 +32,7 @@ public class ReceptionService {
                         "CONCAT(LEFT(c.idcard, 6), '********', RIGHT(c.idcard, 4)) AS idcardMasked, c.room_no AS roomNo, " +
                         "b.bed_no AS bedNo, c.building_no AS buildingNo, c.checkin_date AS checkinDate, c.expiration_date AS expirationDate, " +
                         "c.contact_tel AS contactTel, c.family_member AS familyMember " +
-                        "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 ");
+                        "FROM customer c JOIN stay s ON s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL') LEFT JOIN bed b ON b.id = s.current_bed_id WHERE c.is_deleted = 0 ");
         if (StringUtils.hasText(name)) {
             sql.append(" AND c.customer_name LIKE ? ");
             args.add("%" + name.trim() + "%");
@@ -218,9 +218,9 @@ public class ReceptionService {
     }
 
     private void checkCustomer(Integer customerId) {
-        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM customer WHERE id = ? AND is_deleted = 0", Integer.class, customerId);
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM customer c JOIN stay s ON s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL') WHERE c.id = ? AND c.is_deleted = 0", Integer.class, customerId);
         if (count == null || count == 0) {
-            throw new BusinessException(404, "客户不存在或已删除");
+            throw new BusinessException(404, "客户不存在或当前不在住");
         }
     }
 

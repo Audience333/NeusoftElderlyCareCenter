@@ -40,6 +40,18 @@ public class CustomerNurseItem {
     @TableField(exist = false)
     private Integer itemStatus;
     @TableField(exist = false)
+    private Integer totalQty;
+    @TableField(exist = false)
+    private Integer usedQty;
+    @TableField(exist = false)
+    private java.time.LocalDate validFrom;
+    @TableField(exist = false)
+    private java.time.LocalDate validTo;
+    @TableField(exist = false)
+    private String entStatus;
+    @TableField(exist = false)
+    private String source;
+    @TableField(exist = false)
     private Boolean expired;
     @TableField(exist = false)
     private Boolean arrears;

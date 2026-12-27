@@ -27,13 +27,16 @@ public class AuthInterceptor implements HandlerInterceptor {
     private final UserMapper userMapper;
     private final ObjectMapper objectMapper;
     private final OperationLogService operationLogService;
+    private final com.neusoft.elderlycare.service.PermissionService permissionService;
 
     public AuthInterceptor(JwtUtil jwtUtil, UserMapper userMapper, ObjectMapper objectMapper,
-                           OperationLogService operationLogService) {
+                           OperationLogService operationLogService,
+                           com.neusoft.elderlycare.service.PermissionService permissionService) {
         this.jwtUtil = jwtUtil;
         this.userMapper = userMapper;
         this.objectMapper = objectMapper;
         this.operationLogService = operationLogService;
+        this.permissionService = permissionService;
     }
 
     @Override
@@ -67,6 +70,17 @@ public class AuthInterceptor implements HandlerInterceptor {
             if (denied != null) {
                 writeError(response, 403, denied);
                 return false;
+            }
+            if (handler instanceof org.springframework.web.method.HandlerMethod hm) {
+                com.neusoft.elderlycare.security.RequirePerm perm =
+                        org.springframework.core.annotation.AnnotatedElementUtils.findMergedAnnotation(hm.getMethod(), com.neusoft.elderlycare.security.RequirePerm.class);
+                if (perm == null) {
+                    perm = org.springframework.core.annotation.AnnotatedElementUtils.findMergedAnnotation(hm.getBeanType(), com.neusoft.elderlycare.security.RequirePerm.class);
+                }
+                if (perm != null && !permissionService.has(user.getRoleId(), perm.value())) {
+                    writeError(response, 403, "无权限执行该操作（需要权限：" + perm.value() + "）");
+                    return false;
+                }
             }
             return true;
         } catch (com.neusoft.elderlycare.common.BusinessException e) {

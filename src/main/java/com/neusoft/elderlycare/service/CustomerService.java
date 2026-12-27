@@ -43,10 +43,12 @@ public class CustomerService {
     private final UserMapper userMapper;
     private final CustomerNurseItemMapper customerNurseItemMapper;
     private final BedOpsService bedOpsService;
+    private final StayService stayService;
 
     public CustomerService(CustomerMapper customerMapper, BedMapper bedMapper, BedDetailsMapper bedDetailsMapper,
                            NurseLevelMapper nurseLevelMapper, UserMapper userMapper,
-                           CustomerNurseItemMapper customerNurseItemMapper, BedOpsService bedOpsService) {
+                           CustomerNurseItemMapper customerNurseItemMapper, BedOpsService bedOpsService,
+                           StayService stayService) {
         this.customerMapper = customerMapper;
         this.bedMapper = bedMapper;
         this.bedDetailsMapper = bedDetailsMapper;
@@ -54,14 +56,30 @@ public class CustomerService {
         this.userMapper = userMapper;
         this.customerNurseItemMapper = customerNurseItemMapper;
         this.bedOpsService = bedOpsService;
+        this.stayService = stayService;
     }
 
     /**
      * 查询客户列表。type：0-自理老人（未配置护理项目），1-护理老人（配置有护理项目），null-全部
      */
     public List<Customer> listCustomers(String name, Integer type) {
+        return listCustomers(name, type, null);
+    }
+
+    /**
+     * scope：active（默认，存在未结束入住周期）/ all（全部档案）/ discharged（已结束周期）
+     */
+    public List<Customer> listCustomers(String name, Integer type, String scope) {
         QueryWrapper<Customer> qw = new QueryWrapper<>();
         qw.eq("is_deleted", 0);
+        String sc = StringUtils.hasText(scope) ? scope.trim() : "active";
+        if ("active".equals(sc)) {
+            qw.inSql("id", "SELECT customer_id FROM stay WHERE status IN ('RESERVED','IN_RESIDENCE','OUT','HOSPITAL')");
+        } else if ("discharged".equals(sc)) {
+            qw.inSql("id", "SELECT customer_id FROM stay WHERE status IN ('DISCHARGED','DEAD')");
+        } else if (!"all".equals(sc)) {
+            throw new BusinessException(400, "未知的查询范围：" + scope);
+        }
         if (StringUtils.hasText(name)) {
             qw.like("customer_name", name.trim());
         }
@@ -97,11 +115,12 @@ public class CustomerService {
 
     @Transactional
     public Customer createCustomer(CustomerSaveRequest req) {
+        normalizeIdentity(req);
         validateRequest(req);
         checkIdCard(req.getIdcard(), null);
         Bed bed = validateBedForRoom(req.getBedId(), req.getRoomNo());
-        if (!bedOpsService.isAvailable(bed)) {
-            throw new BusinessException(400, "所选床位当前不可用（可能处于维修、待清洁消毒或停用状态）");
+        if (req.getCheckinDate().isAfter(java.time.LocalDate.now().plusMonths(12))) {
+            throw new BusinessException(400, "预约入住日期不能超过一年");
         }
         Customer customer = new Customer();
         copyRequest(customer, req, bed);
@@ -112,105 +131,75 @@ public class CustomerService {
         customer.setRoomNo(String.valueOf(bed.getRoomNo()));
         customer.setBedId(bed.getId());
         customerMapper.insert(customer);
-
-        BedDetails details = new BedDetails();
-        details.setStartDate(req.getCheckinDate());
-        details.setEndDate(req.getExpirationDate());
-        details.setBedDetails("606#" + bed.getBedNo());
-        details.setCustomerId(customer.getId());
-        details.setBedId(bed.getId());
-        details.setIsDeleted(0);
-        bedDetailsMapper.insert(details);
-
-        bed.setBedStatus(2);
-        bedMapper.updateById(bed);
+        stayService.createStay(customer.getId(), bed.getId(), req.getCheckinDate(), req.getExpirationDate(),
+                null, null, req.getStayType(), req.getAdmissionSource());
         return getCustomerDetail(customer.getId());
+    }
+
+    /** 身份证与出生日期/性别一致性校验，并根据身份证补齐出生日期 */
+    private void normalizeIdentity(CustomerSaveRequest req) {
+        String id = com.neusoft.elderlycare.common.IdCardUtil.normalize(req.getIdcard());
+        if (!com.neusoft.elderlycare.common.IdCardUtil.isValid(id)) {
+            throw new BusinessException(400, "身份证号格式或校验位不正确，请输入有效的 18 位居民身份证号");
+        }
+        req.setIdcard(id);
+        java.time.LocalDate idBirth = com.neusoft.elderlycare.common.IdCardUtil.birthdayOf(id);
+        if (req.getBirthday() == null) {
+            req.setBirthday(idBirth);
+        } else if (!req.getBirthday().equals(idBirth)) {
+            throw new BusinessException(400, "出生日期与身份证号不一致（身份证对应 " + idBirth + "）");
+        }
+        Integer idSex = com.neusoft.elderlycare.common.IdCardUtil.genderOf(id);
+        if (idSex != null && req.getCustomerSex() != null && !idSex.equals(req.getCustomerSex())) {
+            throw new BusinessException(400, "性别与身份证号不一致");
+        }
+        if (req.getCustomerSex() == null && idSex != null) {
+            req.setCustomerSex(idSex);
+        }
     }
 
     @Transactional
     public Customer updateCustomer(Integer id, CustomerSaveRequest req) {
         Customer existing = getActiveCustomer(id);
+        normalizeIdentity(req);
         validateRequest(req);
         checkIdCard(req.getIdcard(), id);
         Bed newBed = validateBedForRoom(req.getBedId(), req.getRoomNo());
-        boolean bedChanged = !Objects.equals(existing.getBedId(), newBed.getId());
-        LocalDate today = LocalDate.now();
-
-        if (bedChanged) {
-            if (!bedOpsService.isAvailable(newBed)) {
-                throw new BusinessException(400, "只能调换到空闲可用的床位");
-            }
-            Bed oldBed = existing.getBedId() == null ? null : bedMapper.selectById(existing.getBedId());
-            if (oldBed != null) {
-                bedOpsService.releaseBedAfterLeaving(oldBed.getId(), false, "客户换房释放旧床位");
-            }
-            List<BedDetails> activeDetails = getActiveBedDetails(id);
-            for (BedDetails d : activeDetails) {
-                d.setIsDeleted(1);
-                d.setEndDate(today);
-                bedDetailsMapper.updateById(d);
-            }
-            BedDetails details = new BedDetails();
-            details.setStartDate(today);
-            details.setEndDate(req.getExpirationDate());
-            details.setBedDetails("606#" + newBed.getBedNo());
-            details.setCustomerId(id);
-            details.setBedId(newBed.getId());
-            details.setIsDeleted(0);
-            bedDetailsMapper.insert(details);
-            newBed.setBedStatus(2);
-            bedMapper.updateById(newBed);
-        } else {
-            List<BedDetails> activeDetails = getActiveBedDetails(id);
-            for (BedDetails d : activeDetails) {
-                d.setStartDate(req.getCheckinDate());
-                d.setEndDate(req.getExpirationDate());
-                bedDetailsMapper.updateById(d);
-            }
+        LocalDate oldCheckin = existing.getCheckinDate();
+        if (oldCheckin != null && req.getExpirationDate().isBefore(oldCheckin)) {
+            throw new BusinessException(400, "合同到期时间不能早于入住时间");
         }
-
+        boolean bedChanged = !Objects.equals(existing.getBedId(), newBed.getId());
+        if (bedChanged) {
+            // 换床统一走入住周期服务（性别政策、床位可用性、旧床释放、占用记录、押金/费用周期均保持一致）
+            java.util.Map<String, Object> stay = stayService.requireInHouse(id);
+            stayService.onBedChanged(((Number) stay.get("id")).longValue(), newBed.getId(), "编辑客户时调换床位");
+        }
         LocalDate oldExpiration = existing.getExpirationDate();
         copyRequest(existing, req, newBed);
         existing.setBuildingNo("606");
         existing.setRoomNo(String.valueOf(newBed.getRoomNo()));
         existing.setBedId(newBed.getId());
-        if (bedChanged) {
-            // 换床时开始日期相关字段已按当天生成床位详情，客户入住日期仍以表单为准
-            existing.setCheckinDate(req.getCheckinDate());
-        }
-        if (!Objects.equals(oldExpiration, req.getExpirationDate())) {
-            for (BedDetails d : getActiveBedDetails(id)) {
-                d.setEndDate(req.getExpirationDate());
-                bedDetailsMapper.updateById(d);
-            }
-        }
+        // 编辑档案不回溯修改入住日期（防止篡改床位使用历史起点）
+        existing.setCheckinDate(oldCheckin);
         customerMapper.updateById(existing);
+        if (!Objects.equals(oldExpiration, req.getExpirationDate())) {
+            stayService.syncCheckoutDate(id, req.getExpirationDate());
+        }
         return getCustomerDetail(id);
     }
 
     @Transactional
     public void deleteCustomer(Integer id) {
         Customer customer = getActiveCustomer(id);
+        if (stayService.findActiveStay(id) != null) {
+            throw new BusinessException(400, "该客户存在未结束的入住周期，请先办理退住结算；档案归档仅用于录入错误的纠正");
+        }
         customer.setIsDeleted(1);
         customerMapper.updateById(customer);
-        Set<Integer> bedIds = new HashSet<>();
-        if (customer.getBedId() != null) {
-            bedIds.add(customer.getBedId());
-        }
-        for (BedDetails d : getActiveBedDetails(id)) {
-            d.setIsDeleted(1);
-            bedDetailsMapper.updateById(d);
-            if (d.getBedId() != null) {
-                bedIds.add(d.getBedId());
-            }
-        }
-        boolean terminal = StringUtils.hasText(customer.getIsolationType());
-        for (Integer bedId : bedIds) {
-            bedOpsService.releaseBedAfterLeaving(bedId, terminal, "删除客户释放床位");
-        }
         customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
                 .eq(Customer::getId, id)
-                .set(Customer::getStayStatus, "DISCHARGED")
+                .set(Customer::getStayStatus, "ARCHIVED")
                 .set(Customer::getIsolationType, null));
     }
 
@@ -280,15 +269,15 @@ public class CustomerService {
         if (!StringUtils.hasText(idcard)) {
             return;
         }
-        LambdaQueryWrapper<Customer> lw = new LambdaQueryWrapper<Customer>()
-                .eq(Customer::getIdcard, idcard.trim())
-                .eq(Customer::getIsDeleted, 0);
-        if (excludeId != null) {
-            lw.ne(Customer::getId, excludeId);
-        }
-        Long count = customerMapper.selectCount(lw);
-        if (count != null && count > 0) {
-            throw new BusinessException(400, "该身份证号已登记入住");
+        List<Customer> same = customerMapper.selectList(new LambdaQueryWrapper<Customer>()
+                .eq(Customer::getIdcard, com.neusoft.elderlycare.common.IdCardUtil.normalize(idcard))
+                .eq(Customer::getIsDeleted, 0));
+        for (Customer c : same) {
+            if (excludeId != null && excludeId.equals(c.getId())) continue;
+            // 同一身份证只允许存在一条未结束的入住周期；退住后再次入住沿用原档案
+            if (stayService.findActiveStay(c.getId()) != null) {
+                throw new BusinessException(400, "该身份证号已有在住或预约中的记录，不能重复登记入住");
+            }
         }
     }
 
@@ -331,11 +320,17 @@ public class CustomerService {
         if (req.getExpirationDate().isBefore(req.getCheckinDate())) {
             throw new BusinessException(400, "合同到期时间不能早于入住时间");
         }
-        if (req.getBirthday() == null && req.getCustomerAge() == null) {
+        if (req.getBirthday() == null) {
             throw new BusinessException(400, "出生日期不能为空");
         }
-        if (req.getBirthday() != null && req.getBirthday().isAfter(LocalDate.now())) {
+        if (req.getBirthday().isAfter(LocalDate.now())) {
             throw new BusinessException(400, "出生日期不能晚于今天");
+        }
+        if (req.getCheckinDate().isBefore(req.getBirthday())) {
+            throw new BusinessException(400, "入住时间不能早于出生日期");
+        }
+        if (req.getCustomerName().trim().length() > 20) {
+            throw new BusinessException(400, "客户姓名过长");
         }
     }
 

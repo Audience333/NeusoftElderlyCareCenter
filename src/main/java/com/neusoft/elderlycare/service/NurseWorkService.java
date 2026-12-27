@@ -30,13 +30,18 @@ public class NurseWorkService {
     private final CustomerService customerService;
     private final NurseService nurseService;
     private final CustomerNurseItemMapper customerNurseItemMapper;
+    private final CareExecutionService careExecutionService;
+    private final StayService stayService;
 
     public NurseWorkService(JdbcTemplate jdbc, CustomerService customerService, NurseService nurseService,
-                            CustomerNurseItemMapper customerNurseItemMapper) {
+                            CustomerNurseItemMapper customerNurseItemMapper, CareExecutionService careExecutionService,
+                            StayService stayService) {
         this.jdbc = jdbc;
         this.customerService = customerService;
         this.nurseService = nurseService;
         this.customerNurseItemMapper = customerNurseItemMapper;
+        this.careExecutionService = careExecutionService;
+        this.stayService = stayService;
     }
 
     private String[] scopeInfo(Integer userId) {
@@ -192,8 +197,21 @@ public class NurseWorkService {
         }
         UserContext.LoginUser user = UserContext.require();
         String remark = body.get("auditRemark") == null ? null : String.valueOf(body.get("auditRemark"));
-        jdbc.update("UPDATE nurserecord SET audit_status = ?, audit_by = ?, audit_time = NOW(), audit_remark = ? WHERE id = ?",
-                auditStatus, user.getNickname(), remark, recordId);
+        Integer oldStatus = jdbc.queryForObject("SELECT COALESCE(audit_status, 0) FROM nurserecord WHERE id = ?", Integer.class, recordId);
+        if (oldStatus != null && oldStatus == 1) throw new BusinessException(400, "该护理记录已审核通过，不能重复审核");
+        if (auditStatus == 2) {
+            // 审核退回 = 作废记录并返还已扣次数，保留退回原因
+            careExecutionService.voidRecord(recordId, remark == null || remark.isBlank() ? "护士审核退回" : remark, user.getNickname(), userId);
+            java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+            result.put("id", recordId);
+            result.put("auditStatus", 2);
+            result.put("auditBy", user.getNickname());
+            result.put("auditRemark", remark);
+            result.put("voided", true);
+            return result;
+        }
+        jdbc.update("UPDATE nurserecord SET audit_status = 1, audit_by = ?, audit_time = NOW(), audit_remark = ? WHERE id = ?",
+                user.getNickname(), remark, recordId);
         return queryRecords(userId, null, null, null).stream()
                 .filter(r -> Integer.valueOf(recordId).equals(r.get("id")))
                 .findFirst().orElse(null);
@@ -261,7 +279,8 @@ public class NurseWorkService {
         List<Object> args1 = new ArrayList<>();
         String contractSql = "SELECT c.id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, " +
                 "c.expiration_date AS expirationDate, DATEDIFF(c.expiration_date, CURDATE()) AS daysLeft " +
-                "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 " +
+                "FROM customer c JOIN stay st ON st.customer_id = c.id AND st.status IN ('IN_RESIDENCE','OUT','HOSPITAL') " +
+                "LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 " +
                 "AND c.expiration_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 60 DAY) ";
         contractSql += scopeClause(userId, args1, "c") + " ORDER BY c.expiration_date ASC";
         List<Map<String, Object>> expiringContracts = RowUtil.normalize(jdbc.queryForList(contractSql, args1.toArray()));
@@ -271,7 +290,8 @@ public class NurseWorkService {
                 "cni.maturity_time AS maturityTime, cni.nurse_number AS nurseNumber, " +
                 "CASE WHEN cni.maturity_time < CURDATE() THEN 1 ELSE 0 END AS expired, " +
                 "CASE WHEN cni.nurse_number <= 0 THEN 1 ELSE 0 END AS arrears " +
-                "FROM customernurseitem cni JOIN customer c ON c.id = cni.custormer_id LEFT JOIN nursecontent nc ON nc.id = cni.item_id " +
+                "FROM customernurseitem cni JOIN customer c ON c.id = cni.custormer_id JOIN stay st ON st.customer_id = c.id AND st.status IN ('IN_RESIDENCE','OUT','HOSPITAL') " +
+                "LEFT JOIN nursecontent nc ON nc.id = cni.item_id " +
                 "WHERE (cni.is_deleted IS NULL OR cni.is_deleted = 0) AND c.is_deleted = 0 " +
                 "AND (cni.maturity_time < CURDATE() OR cni.nurse_number <= 0) ";
         itemsSql += scopeClause(userId, args2, "c") + " ORDER BY cni.maturity_time ASC, cni.id ASC";
@@ -279,7 +299,8 @@ public class NurseWorkService {
 
         List<Object> args3 = new ArrayList<>();
         String eventSql = "SELECT ne.id, c.customer_name AS customerName, ne.event_type AS eventType, ne.severity, ne.description, ne.status, ne.create_time AS createTime " +
-                "FROM nurse_event ne JOIN customer c ON c.id = ne.customer_id WHERE ne.is_deleted = 0 AND ne.status <> '已关闭' ";
+                "FROM nurse_event ne JOIN customer c ON c.id = ne.customer_id JOIN stay st ON st.customer_id = c.id AND st.status IN ('IN_RESIDENCE','OUT','HOSPITAL') " +
+                "WHERE ne.is_deleted = 0 AND ne.status <> '已关闭' ";
         eventSql += scopeClause(userId, args3, "c") + " ORDER BY ne.id DESC";
         List<Map<String, Object>> pendingEvents = RowUtil.normalize(jdbc.queryForList(eventSql, args3.toArray()));
 

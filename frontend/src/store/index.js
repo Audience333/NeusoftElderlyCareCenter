@@ -16,7 +16,8 @@ const store = createStore({
       token: localStorage.getItem('yyzx_token') || '',
       user: readJson('yyzx_user', null),
       roleName: localStorage.getItem('yyzx_role') || '',
-      menus: readJson('yyzx_menus', [])
+      menus: readJson('yyzx_menus', []),
+      mustChangePassword: localStorage.getItem('yyzx_must_change') === '1'
     }
   },
   getters: {
@@ -30,6 +31,8 @@ const store = createStore({
       state.user = payload.user
       state.roleName = payload.roleName || ''
       state.menus = payload.menus || []
+      state.mustChangePassword = !!payload.mustChangePassword
+      localStorage.setItem('yyzx_must_change', state.mustChangePassword ? '1' : '0')
       localStorage.setItem('yyzx_token', state.token)
       localStorage.setItem('yyzx_user', JSON.stringify(state.user))
       localStorage.setItem('yyzx_role', state.roleName)
@@ -40,6 +43,8 @@ const store = createStore({
       state.user = null
       state.roleName = ''
       state.menus = []
+      state.mustChangePassword = false
+      localStorage.removeItem('yyzx_must_change')
       localStorage.removeItem('yyzx_token')
       localStorage.removeItem('yyzx_user')
       localStorage.removeItem('yyzx_role')
@@ -53,7 +58,8 @@ const store = createStore({
         token: data.token,
         user: data.user,
         roleName: data.roleName,
-        menus: data.menus
+        menus: data.menus,
+        mustChangePassword: data.mustChangePassword
       })
       return data
     },
@@ -63,7 +69,8 @@ const store = createStore({
         token: state.token,
         user: data.user,
         roleName: data.roleName,
-        menus: data.menus
+        menus: data.menus,
+        mustChangePassword: data.mustChangePassword
       })
       return data
     },

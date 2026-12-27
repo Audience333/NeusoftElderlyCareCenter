@@ -7,6 +7,7 @@ import com.neusoft.elderlycare.util.UserContext;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -16,7 +17,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 家属/老人 H5 端接口（角色 3 家属/监护人，角色 13 老人本人）
+ * 家属/长者 H5 端接口（角色 3 家属/监护人，角色 13 老人本人，数据范围按 family_customer 绑定）
  */
 @RestController
 @RequestMapping("/api/family")
@@ -71,5 +72,17 @@ public class FamilyController {
     @PostMapping("/tickets")
     public Result<Map<String, Object>> submitTicket(@RequestBody Map<String, Object> body) {
         return Result.ok("提交成功", familyService.submitTicket(UserContext.require().getId(), body));
+    }
+
+    @PutMapping("/notifications/{id}/read")
+    public Result<Void> readNotification(@PathVariable Integer id) {
+        familyService.markNotificationRead(UserContext.require().getId(), id);
+        return Result.ok("已读", null);
+    }
+
+    @PutMapping("/notifications/read-all")
+    public Result<Void> readAll(@RequestParam(required = false) Integer customerId) {
+        familyService.markAllNotificationsRead(UserContext.require().getId(), customerId);
+        return Result.ok("全部标为已读", null);
     }
 }

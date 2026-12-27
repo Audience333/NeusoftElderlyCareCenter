@@ -27,9 +27,35 @@ import java.util.Map;
 public class NurseWorkController {
 
     private final NurseWorkService nurseWorkService;
+    private final com.neusoft.elderlycare.service.MedicalOrderService medicalOrderService;
 
-    public NurseWorkController(NurseWorkService nurseWorkService) {
+    public NurseWorkController(NurseWorkService nurseWorkService,
+                               com.neusoft.elderlycare.service.MedicalOrderService medicalOrderService) {
         this.nurseWorkService = nurseWorkService;
+        this.medicalOrderService = medicalOrderService;
+    }
+
+    // ===================== 护士给药执行（按给药单，角色 4） =====================
+    @GetMapping("/medication-schedules")
+    public Result<List<Map<String, Object>>> medicationSchedules(@RequestParam(required = false) String date,
+                                                                 @RequestParam(required = false) String status,
+                                                                 @RequestParam(required = false) String customerName) {
+        return Result.ok(medicalOrderService.schedules(date, status, customerName));
+    }
+
+    @PutMapping("/medication-schedules/{id}/administer")
+    public Result<Map<String, Object>> administer(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
+        return Result.ok("给药已执行", medicalOrderService.administer(id, body == null ? Map.of() : body, UserContext.require()));
+    }
+
+    @PutMapping("/medication-schedules/{id}/refuse")
+    public Result<Map<String, Object>> refuse(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
+        return Result.ok("已登记拒服", medicalOrderService.refuse(id, body == null ? Map.of() : body, UserContext.require()));
+    }
+
+    @GetMapping("/medication-checkers")
+    public Result<List<Map<String, Object>>> medicationCheckers() {
+        return Result.ok(medicalOrderService.checkerOptions());
     }
 
     @GetMapping("/customers")

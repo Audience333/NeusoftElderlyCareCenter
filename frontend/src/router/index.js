@@ -75,7 +75,8 @@ const routes = [
       { path: '/pharmacist/workbench', component: () => import('../views/PharmacistWorkbench.vue'), meta: { title: '药房管理', roles: [10] } },
       { path: '/audit/workbench', component: () => import('../views/AuditWorkbench.vue'), meta: { title: '审计监督', roles: [11] } },
       { path: '/volunteer/activities', component: () => import('../views/VolunteerActivities.vue'), meta: { title: '志愿服务', roles: [12] } },
-      { path: '/ops/center', component: () => import('../views/OpsCenter.vue'), meta: { title: '运营中心', roles: [1, 4, 5, 6, 8, 11, 14] } }
+      { path: '/ops/center', component: () => import('../views/OpsCenter.vue'), meta: { title: '运营中心', roles: [1, 4, 5, 6, 8, 11, 14] } },
+      { path: '/medication/center', component: () => import('../views/MedicationCenter.vue'), meta: { title: '药事与给药', roles: [4, 10] } }
     ]
   },
   { path: '/:pathMatch(.*)*', redirect: '/' }

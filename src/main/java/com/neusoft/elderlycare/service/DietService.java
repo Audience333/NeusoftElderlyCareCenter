@@ -25,7 +25,7 @@ public class DietService {
 
     public List<Map<String, Object>> customers() {
         return RowUtil.normalize(jdbc.queryForList(
-                "SELECT id, customer_name AS customerName, room_no AS roomNo FROM customer WHERE is_deleted = 0 ORDER BY id"));
+                "SELECT c.id, c.customer_name AS customerName, c.room_no AS roomNo FROM customer c WHERE c.is_deleted = 0 AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL')) ORDER BY c.id"));
     }
 
     public List<Map<String, Object>> preferences(String customerName) {
@@ -56,7 +56,7 @@ public class DietService {
         if (customerId == null) {
             throw new BusinessException(400, "请选择客户");
         }
-        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM customer WHERE id = ? AND is_deleted = 0", Integer.class, customerId);
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM stay WHERE customer_id = ? AND status IN ('IN_RESIDENCE','OUT','HOSPITAL')", Integer.class, customerId);
         if (count == null || count == 0) {
             throw new BusinessException(404, "客户不存在");
         }

@@ -27,11 +27,19 @@ public class UserService {
     private final UserMapper userMapper;
     private final RoleMapper roleMapper;
     private final CustomerMapper customerMapper;
+    private final PasswordService passwordService;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private final AuthService authService;
 
-    public UserService(UserMapper userMapper, RoleMapper roleMapper, CustomerMapper customerMapper) {
+    public UserService(UserMapper userMapper, RoleMapper roleMapper, CustomerMapper customerMapper,
+                       PasswordService passwordService, org.springframework.jdbc.core.JdbcTemplate jdbc,
+                       @org.springframework.context.annotation.Lazy AuthService authService) {
         this.userMapper = userMapper;
         this.roleMapper = roleMapper;
         this.customerMapper = customerMapper;
+        this.passwordService = passwordService;
+        this.jdbc = jdbc;
+        this.authService = authService;
     }
 
     public List<Role> listRoles() {
@@ -87,14 +95,15 @@ public class UserService {
             throw new BusinessException(400, "系统账号已存在");
         }
         String phone = req.getPhoneNumber().trim();
-        String password = StringUtils.hasText(req.getPassword()) ? req.getPassword() : defaultPassword(phone);
+        boolean defaultPwd = !StringUtils.hasText(req.getPassword());
+        String rawPassword = defaultPwd ? defaultPassword(phone) : req.getPassword();
         Integer operator = UserContext.getUserId();
         LocalDate today = LocalDate.now();
 
         User user = new User();
         user.setNickname(req.getNickname().trim());
         user.setUsername(username);
-        user.setPassword(password);
+        user.setPassword(passwordService.hash(rawPassword));
         user.setSex(req.getSex());
         user.setEmail(req.getEmail());
         user.setPhoneNumber(phone);
@@ -105,6 +114,8 @@ public class UserService {
         user.setUpdateBy(operator == null ? 0 : operator);
         user.setIsDeleted(0);
         userMapper.insert(user);
+        jdbc.update("UPDATE `user` SET must_change_password = ?, account_type = ? WHERE id = ?", defaultPwd ? 1 : 0,
+                accountType(role.getId()), user.getId());
         user.setPassword(null);
         user.setRoleName(role.getName());
         return user;
@@ -141,8 +152,10 @@ public class UserService {
         if (StringUtils.hasText(req.getPhoneNumber())) {
             existing.setPhoneNumber(req.getPhoneNumber().trim());
         }
-        if (StringUtils.hasText(req.getPassword())) {
-            existing.setPassword(req.getPassword());
+        boolean passwordChanged = StringUtils.hasText(req.getPassword());
+        if (passwordChanged) {
+            existing.setPassword(passwordService.hash(req.getPassword()));
+            jdbc.update("UPDATE `user` SET must_change_password = 1 WHERE id = ?", id);
         }
         Role role = existing.getRoleId() == null ? null : roleMapper.selectById(existing.getRoleId());
         if (req.getRoleId() != null) {
@@ -160,6 +173,7 @@ public class UserService {
                 }
                 existing.setRoleId(newRole.getId());
                 role = newRole;
+                jdbc.update("UPDATE `user` SET account_type = ? WHERE id = ?", accountType(newRole.getId()), id);
             }
         }
         existing.setUpdateTime(LocalDate.now());
@@ -199,6 +213,21 @@ public class UserService {
             throw new BusinessException(404, "用户不存在或已被删除");
         }
         return user;
+    }
+
+    /** 管理员重置密码：生成随机临时密码，首次登录强制修改 */
+    public String resetPassword(Integer id) {
+        User user = getActiveUser(id);
+        String temp = passwordService.tempPassword();
+        jdbc.update("UPDATE `user` SET password = ?, must_change_password = 1 WHERE id = ?", passwordService.hash(temp), id);
+        authService.clearLoginLock(user.getUsername());
+        return temp;
+    }
+
+    private String accountType(Integer roleId) {
+        if (Integer.valueOf(3).equals(roleId)) return "GUARDIAN";
+        if (Integer.valueOf(13).equals(roleId)) return "ELDER";
+        return "STAFF";
     }
 
     private Role validateRole(Integer roleId) {

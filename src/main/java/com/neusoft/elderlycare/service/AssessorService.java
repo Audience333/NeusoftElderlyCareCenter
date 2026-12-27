@@ -20,9 +20,11 @@ import java.util.Map;
 public class AssessorService {
 
     private final JdbcTemplate jdbc;
+    private final BedStateService bedStateService;
 
-    public AssessorService(JdbcTemplate jdbc) {
+    public AssessorService(JdbcTemplate jdbc, BedStateService bedStateService) {
         this.jdbc = jdbc;
+        this.bedStateService = bedStateService;
     }
 
     public List<Map<String, Object>> listLeads(String name, String status) {
@@ -81,7 +83,7 @@ public class AssessorService {
                         "a.assess_date AS assessDate, a.selfcare_score AS selfcareScore, a.cognition_score AS cognitionScore, " +
                         "a.mobility_score AS mobilityScore, a.risk_score AS riskScore, a.result_level_id AS resultLevelId, " +
                         "a.result_level_name AS resultLevelName, a.suggestion, a.assessor_name AS assessorName, a.create_time AS createTime " +
-                        "FROM admission_assessment a LEFT JOIN customer_lead l ON l.id = a.lead_id WHERE 1=1 ");
+                        "FROM admission_assessment a LEFT JOIN customer_lead l ON l.id = a.lead_id WHERE (a.is_deleted IS NULL OR a.is_deleted = 0) ");
         if (StringUtils.hasText(elderName)) {
             sql.append(" AND a.elder_name LIKE ? ");
             args.add("%" + elderName.trim() + "%");
@@ -136,21 +138,29 @@ public class AssessorService {
     }
 
     public void deleteAssessment(Integer id) {
-        int affected = jdbc.update("DELETE FROM admission_assessment WHERE id = ?", id);
-        if (affected == 0) throw new BusinessException(404, "评估记录不存在");
+        // 评估记录属于健康档案，只做逻辑作废，不物理删除
+        int affected = jdbc.update("UPDATE admission_assessment SET is_deleted = 1 WHERE id = ? AND (is_deleted IS NULL OR is_deleted = 0)", id);
+        if (affected == 0) throw new BusinessException(404, "评估记录不存在或已作废");
     }
 
     public Map<String, Object> reminders() {
         Map<String, Object> result = new LinkedHashMap<>();
-        List<Map<String, Object>> vacantBeds = RowUtil.normalize(jdbc.queryForList(
-                "SELECT b.id AS bedId, b.bed_no AS bedNo, b.room_no AS roomNo, r.room_floor AS roomFloor " +
-                        "FROM bed b LEFT JOIN room r ON r.room_no = b.room_no WHERE b.bed_status = 1 ORDER BY b.room_no, b.bed_no"));
+        // 空床口径与 BedStateService 完全一致：排除待清洁/消毒、维修、停用、报废、被预约/保留锁定、房间停用的床位
+        List<Map<String, Object>> vacantBeds = new ArrayList<>();
+        for (Map<String, Object> b : jdbc.queryForList(
+                "SELECT b.id AS bedId, b.bed_no AS bedNo, b.room_no AS roomNo, r.room_floor AS roomFloor, r.room_type AS roomType, r.gender_policy AS genderPolicy " +
+                        "FROM bed b LEFT JOIN room r ON r.room_no = b.room_no ORDER BY b.room_no, b.bed_no")) {
+            if (bedStateService.isAvailable(((Number) b.get("bedId")).intValue())) {
+                vacantBeds.add(RowUtil.normalizeOne(b));
+            }
+        }
         result.put("vacantCount", vacantBeds.size());
         result.put("vacantBeds", vacantBeds);
         result.put("expiringContracts", RowUtil.normalize(jdbc.queryForList(
                 "SELECT c.id AS customerId, c.customer_name AS customerName, c.room_no AS roomNo, b.bed_no AS bedNo, c.expiration_date AS expirationDate, " +
                         "DATEDIFF(c.expiration_date, CURDATE()) AS daysLeft, c.contact_tel AS contactTel, c.family_member AS familyMember " +
                         "FROM customer c LEFT JOIN bed b ON b.id = c.bed_id WHERE c.is_deleted = 0 " +
+                        "AND EXISTS (SELECT 1 FROM stay s WHERE s.customer_id = c.id AND s.status IN ('IN_RESIDENCE','OUT','HOSPITAL')) " +
                         "AND c.expiration_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 60 DAY) ORDER BY c.expiration_date ASC")));
         List<Map<String, Object>> leads = listLeads(null, null);
         long followToday = leads.stream().filter(l -> l.get("nextFollowTime") != null && !"已入住".equals(l.get("status")) && !"已流失".equals(l.get("status")))

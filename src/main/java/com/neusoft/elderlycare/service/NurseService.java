@@ -21,6 +21,7 @@ import com.neusoft.elderlycare.mapper.NurseLevelItemMapper;
 import com.neusoft.elderlycare.mapper.NurseLevelMapper;
 import com.neusoft.elderlycare.mapper.NurseRecordMapper;
 import com.neusoft.elderlycare.mapper.UserMapper;
+import com.neusoft.elderlycare.util.UserContext;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -48,11 +49,16 @@ public class NurseService {
     private final CustomerMapper customerMapper;
     private final UserMapper userMapper;
     private final CustomerService customerService;
+    private final StayService stayService;
+    private final BillingService billingService;
+    private final CareExecutionService careExecutionService;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     public NurseService(NurseLevelMapper nurseLevelMapper, NurseLevelItemMapper nurseLevelItemMapper,
                         NurseContentMapper nurseContentMapper, CustomerNurseItemMapper customerNurseItemMapper,
                         NurseRecordMapper nurseRecordMapper, CustomerMapper customerMapper, UserMapper userMapper,
-                        CustomerService customerService) {
+                        CustomerService customerService, StayService stayService, BillingService billingService,
+                        CareExecutionService careExecutionService, org.springframework.jdbc.core.JdbcTemplate jdbc) {
         this.nurseLevelMapper = nurseLevelMapper;
         this.nurseLevelItemMapper = nurseLevelItemMapper;
         this.nurseContentMapper = nurseContentMapper;
@@ -61,6 +67,10 @@ public class NurseService {
         this.customerMapper = customerMapper;
         this.userMapper = userMapper;
         this.customerService = customerService;
+        this.stayService = stayService;
+        this.billingService = billingService;
+        this.careExecutionService = careExecutionService;
+        this.jdbc = jdbc;
     }
 
     private boolean active(Integer deleted) {
@@ -325,89 +335,86 @@ public class NurseService {
         return result;
     }
 
+    /** 设置/变更护理级别：记录变更单并同步入住周期；不删除客户已购买的任何护理权益 */
+    @Transactional
     public Map<String, Object> setCustomerLevel(Integer customerId, Integer levelId) {
-        if (levelId == null) {
-            throw new BusinessException(400, "请选择护理级别");
-        }
+        if (levelId == null) throw new BusinessException(400, "请选择护理级别");
         Customer customer = customerService.getActiveCustomer(customerId);
-        if (customer.getLevelId() != null) {
-            throw new BusinessException(400, "该客户已设置护理级别，如需更改请先移除当前护理级别");
-        }
+        stayService.requireInHouse(customerId);
         NurseLevel level = nurseLevelMapper.selectById(levelId);
         if (level == null || !active(level.getIsDeleted()) || !Integer.valueOf(1).equals(level.getLevelStatus())) {
             throw new BusinessException(400, "护理级别不存在或已停用");
         }
-        customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
-                .eq(Customer::getId, customerId)
-                .set(Customer::getLevelId, levelId));
+        Integer oldLevelId = customer.getLevelId();
+        if (Objects.equals(oldLevelId, levelId)) {
+            return getCustomerNurseInfo(customerId);
+        }
+        Map<String, Object> stay = stayService.findInHouseStay(customerId);
+        Long stayId = stay == null ? null : ((Number) stay.get("id")).longValue();
+        UserContext.LoginUser op = UserContext.get();
+        jdbc.update("INSERT INTO care_level_change(stay_id, customer_id, from_level_id, to_level_id, operator_id, operator_name, remark) VALUES(?,?,?,?,?,?,?)",
+                stayId, customerId, oldLevelId, levelId, op == null ? null : op.getId(), op == null ? "系统" : op.getNickname(),
+                oldLevelId == null ? "首次设置护理级别" : "护理级别变更（原级别已购未用完的项目继续有效至到期）");
+        stayService.syncLevel(customerId, levelId);
         return getCustomerNurseInfo(customerId);
     }
 
+    /** 移除护理级别：只清除当前级别标识，不删除客户已付费的护理项目；需要停用项目请使用服务关注中的“移除”或到期处理 */
     @Transactional
     public Map<String, Object> removeCustomerLevel(Integer customerId) {
         Customer customer = customerService.getActiveCustomer(customerId);
         Integer oldLevelId = customer.getLevelId();
-        if (oldLevelId == null) {
-            throw new BusinessException(400, "该客户没有护理级别，无需移除");
-        }
-        customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
-                .eq(Customer::getId, customerId)
-                .set(Customer::getLevelId, null));
-        customerNurseItemMapper.update(null, new LambdaUpdateWrapper<CustomerNurseItem>()
-                .eq(CustomerNurseItem::getCustomerId, customerId)
-                .eq(CustomerNurseItem::getLevelId, oldLevelId)
-                .and(w -> w.isNull(CustomerNurseItem::getIsDeleted).or().eq(CustomerNurseItem::getIsDeleted, 0))
-                .set(CustomerNurseItem::getIsDeleted, 1));
+        if (oldLevelId == null) throw new BusinessException(400, "该客户没有护理级别，无需移除");
+        Map<String, Object> stay = stayService.findInHouseStay(customerId);
+        Long stayId = stay == null ? null : ((Number) stay.get("id")).longValue();
+        UserContext.LoginUser op = UserContext.get();
+        jdbc.update("INSERT INTO care_level_change(stay_id, customer_id, from_level_id, to_level_id, operator_id, operator_name, remark) VALUES(?,?,?,?,?,?,?)",
+                stayId, customerId, oldLevelId, null, op == null ? null : op.getId(), op == null ? "系统" : op.getNickname(),
+                "移除护理级别（已购权益继续有效）");
+        stayService.syncLevel(customerId, null);
         return getCustomerNurseInfo(customerId);
     }
 
     @Transactional
     public List<CustomerNurseItem> addCustomerLevelItems(Integer customerId, PurchaseRequest request) {
         Customer customer = customerService.getActiveCustomer(customerId);
-        if (customer.getLevelId() == null) {
-            throw new BusinessException(400, "请先为该客户设置护理级别");
-        }
-        if (request == null || request.getItems() == null || request.getItems().isEmpty()) {
-            throw new BusinessException(400, "请选择要添加的护理项目");
-        }
+        stayService.requireInResidence(customerId);
+        if (customer.getLevelId() == null) throw new BusinessException(400, "请先为该客户设置护理级别");
+        if (request == null || request.getItems() == null || request.getItems().isEmpty()) throw new BusinessException(400, "请选择要添加的护理项目");
         Set<Integer> configuredIds = nurseLevelItemMapper.selectList(new LambdaQueryWrapper<NurseLevelItem>()
                         .eq(NurseLevelItem::getLevelId, customer.getLevelId()))
                 .stream().map(NurseLevelItem::getItemId).collect(Collectors.toSet());
+        Long stayId = ((Number) stayService.findInHouseStay(customerId).get("id")).longValue();
         Set<Integer> handled = new HashSet<>();
+        List<Map<String, Object>> billItems = new ArrayList<>();
+        List<Integer> touched = new ArrayList<>();
         for (PurchaseItem req : request.getItems()) {
-            if (req == null || req.getItemId() == null) {
-                throw new BusinessException(400, "护理项目不能为空");
-            }
-            if (!handled.add(req.getItemId())) {
-                throw new BusinessException(400, "同一护理项目不能重复添加");
-            }
-            if (!configuredIds.contains(req.getItemId())) {
-                throw new BusinessException(400, "所选的护理项目不属于当前护理级别");
-            }
+            if (req == null || req.getItemId() == null) throw new BusinessException(400, "护理项目不能为空");
+            if (!handled.add(req.getItemId())) throw new BusinessException(400, "同一护理项目不能重复添加");
+            if (!configuredIds.contains(req.getItemId())) throw new BusinessException(400, "所选的护理项目不属于当前护理级别");
             NurseContent item = nurseContentMapper.selectById(req.getItemId());
-            if (item == null || !active(item.getIsDeleted()) || !Integer.valueOf(1).equals(item.getStatus())) {
-                throw new BusinessException(400, "护理项目不存在或已停用");
-            }
+            if (item == null || !active(item.getIsDeleted()) || !Integer.valueOf(1).equals(item.getStatus())) throw new BusinessException(400, "护理项目不存在或已停用");
             LocalDate buyTime = req.getBuyTime() == null ? LocalDate.now() : req.getBuyTime();
             LocalDate maturityTime = req.getMaturityTime() == null ? buyTime.plusMonths(3) : req.getMaturityTime();
             int number = req.getNurseNumber() == null ? 1 : req.getNurseNumber();
-            if (number <= 0) {
-                throw new BusinessException(400, "购买数量必须大于0");
-            }
-            if (maturityTime.isBefore(buyTime)) {
-                throw new BusinessException(400, "服务到期日期不能早于购买日期");
-            }
+            if (number <= 0) throw new BusinessException(400, "购买数量必须大于0");
+            if (maturityTime.isBefore(buyTime)) throw new BusinessException(400, "服务到期日期不能早于购买日期");
             CustomerNurseItem existing = customerNurseItemMapper.selectOne(new LambdaQueryWrapper<CustomerNurseItem>()
-                    .eq(CustomerNurseItem::getCustomerId, customerId)
-                    .eq(CustomerNurseItem::getItemId, req.getItemId())
+                    .eq(CustomerNurseItem::getCustomerId, customerId).eq(CustomerNurseItem::getItemId, req.getItemId())
                     .eq(CustomerNurseItem::getLevelId, customer.getLevelId())
                     .and(w -> w.isNull(CustomerNurseItem::getIsDeleted).or().eq(CustomerNurseItem::getIsDeleted, 0))
-                    .orderByAsc(CustomerNurseItem::getId)
-                    .last("limit 1"));
+                    .orderByAsc(CustomerNurseItem::getId).last("limit 1"));
             if (existing != null) {
-                existing.setNurseNumber((existing.getNurseNumber() == null ? 0 : existing.getNurseNumber()) + number);
-                existing.setMaturityTime(maturityTime);
+                LocalDate oldValidTo = existing.getMaturityTime();
+                LocalDate newValidTo = oldValidTo != null && oldValidTo.isAfter(maturityTime) ? oldValidTo : maturityTime;
+                int oldTotal = existing.getTotalQty() == null ? (existing.getNurseNumber() == null ? 0 : existing.getNurseNumber()) : existing.getTotalQty();
+                int newTotal = oldTotal + number;
+                existing.setTotalQty(newTotal);
+                existing.setNurseNumber(Math.max(newTotal - (existing.getUsedQty() == null ? 0 : existing.getUsedQty()), 0));
+                existing.setMaturityTime(newValidTo);
+                existing.setValidTo(newValidTo);
                 customerNurseItemMapper.updateById(existing);
+                touched.add(existing.getId());
             } else {
                 CustomerNurseItem itemRecord = new CustomerNurseItem();
                 itemRecord.setItemId(req.getItemId());
@@ -418,9 +425,34 @@ public class NurseService {
                 itemRecord.setBuyTime(buyTime);
                 itemRecord.setMaturityTime(maturityTime);
                 customerNurseItemMapper.insert(itemRecord);
+                applySnapshotAndStay(itemRecord.getId(), item, stayId, buyTime, maturityTime, number, "LEVEL");
+                touched.add(itemRecord.getId());
+            }
+            java.math.BigDecimal price = com.neusoft.elderlycare.common.MoneyUtil.parsePrice(item.getServicePrice());
+            if (price.compareTo(java.math.BigDecimal.ZERO) > 0) {
+                Map<String, Object> bi = new java.util.LinkedHashMap<>();
+                bi.put("feeType", "护理项目购买");
+                bi.put("description", "护理级别项目：" + item.getNursingName() + " ×" + number);
+                bi.put("quantity", java.math.BigDecimal.valueOf(number));
+                bi.put("unitPrice", price);
+                bi.put("amount", price.multiply(java.math.BigDecimal.valueOf(number)));
+                billItems.add(bi);
             }
         }
+        if (!billItems.isEmpty()) {
+            Long billId = billingService.createBill(customerId, stayId, "护理项目购买", "CARE_LEVEL_ITEMS", "CARE-" + System.currentTimeMillis(),
+                    LocalDate.now(), null, LocalDate.now(), null, "护理级别项目配置自动出账（待收款）", billItems);
+            for (Integer entId : touched) jdbc.update("UPDATE customernurseitem SET source_bill_id = COALESCE(source_bill_id, ?) WHERE id = ?", billId, entId);
+        }
         return getCustomerNurseItems(customerId);
+    }
+
+    /** 权益创建时的快照与默认值（价格/执行周期/名称快照，后续目录修改不影响历史权益） */
+    private void applySnapshotAndStay(Integer entitlementId, NurseContent item, Long stayId, LocalDate validFrom, LocalDate validTo, int total, String source) {
+        jdbc.update("UPDATE customernurseitem SET stay_id = ?, item_name_snapshot = ?, unit_price_snapshot = ?, execution_cycle_snapshot = ?, execution_times_snapshot = ?, "
+                        + "total_qty = ?, used_qty = 0, source = ?, valid_from = ?, valid_to = ?, status = 'ACTIVE', nurse_number = ? WHERE id = ?",
+                stayId, item.getNursingName(), item.getServicePrice(), item.getExecutionCycle(), item.getExecutionTimes(),
+                total, source, validFrom, validTo, total, entitlementId);
     }
 
     // ===================== 客户护理项目 / 服务关注 =====================
@@ -465,32 +497,80 @@ public class NurseService {
             record.setQuantityNormal(!arrears);
             List<String> statusList = new ArrayList<>();
             statusList.add(expired ? "到期" : "未到期");
-            statusList.add(arrears ? "欠费" : "数量正常");
+            List<String> statusText = new ArrayList<>();
+            statusText.add(expired ? "已到期" : "未到期");
+            statusText.add(arrears ? "次数已用完" : "次数正常");
             record.setStatusList(statusList);
+            try {
+                Map<String, Object> snap = jdbc.queryForMap("SELECT total_qty, used_qty, valid_from, valid_to, status, source FROM customernurseitem WHERE id = ?", record.getId());
+                record.setTotalQty(snap.get("total_qty") == null ? null : ((Number) snap.get("total_qty")).intValue());
+                record.setUsedQty(snap.get("used_qty") == null ? 0 : ((Number) snap.get("used_qty")).intValue());
+                record.setValidFrom(snap.get("valid_from") == null ? null : LocalDate.parse(String.valueOf(snap.get("valid_from")).substring(0, 10)));
+                record.setValidTo(snap.get("valid_to") == null ? null : LocalDate.parse(String.valueOf(snap.get("valid_to")).substring(0, 10)));
+                record.setEntStatus(snap.get("status") == null ? "ACTIVE" : String.valueOf(snap.get("status")));
+                record.setSource(snap.get("source") == null ? "LEVEL" : String.valueOf(snap.get("source")));
+            } catch (Exception ignored) {
+            }
         }
     }
 
+    /** 续费（只变更权益，不出账；家属端/管理端各自按自身收费流程出账） */
+    @Transactional
     public CustomerNurseItem renewCustomerNurseItem(Integer id, RenewRequest req) {
-        if (req == null || req.getAddNumber() == null || req.getAddNumber() <= 0) {
-            throw new BusinessException(400, "续费新增数量必须大于0");
-        }
-        if (req.getMaturityTime() == null) {
-            throw new BusinessException(400, "请选择服务到期时间");
-        }
+        if (req == null || req.getAddNumber() == null || req.getAddNumber() <= 0) throw new BusinessException(400, "续费新增数量必须大于0");
+        if (req.getMaturityTime() == null) throw new BusinessException(400, "请选择服务到期时间");
         CustomerNurseItem existing = getActiveCustomerNurseItem(id);
-        existing.setNurseNumber((existing.getNurseNumber() == null ? 0 : existing.getNurseNumber()) + req.getAddNumber());
-        existing.setMaturityTime(req.getMaturityTime());
+        stayService.requireInHouse(existing.getCustomerId());
+        Map<String, Object> snap = jdbc.queryForMap("SELECT total_qty, used_qty, status, valid_to FROM customernurseitem WHERE id = ?", id);
+        String entStatus = snap.get("status") == null ? "ACTIVE" : String.valueOf(snap.get("status"));
+        if (List.of("VOID", "REFUNDED", "CONVERTED").contains(entStatus)) throw new BusinessException(400, "该权益已失效（" + entStatus + "），不能续费");
+        if (req.getMaturityTime().isBefore(LocalDate.now())) throw new BusinessException(400, "续费后的到期时间不能早于今天");
+        LocalDate oldValidTo = existing.getMaturityTime() != null ? existing.getMaturityTime()
+                : (snap.get("valid_to") == null ? null : LocalDate.parse(String.valueOf(snap.get("valid_to")).substring(0, 10)));
+        // 续费不允许缩短原有有效期
+        LocalDate newValidTo = oldValidTo != null && oldValidTo.isAfter(req.getMaturityTime()) ? oldValidTo : req.getMaturityTime();
+        int used = snap.get("used_qty") == null ? 0 : ((Number) snap.get("used_qty")).intValue();
+        int oldTotal = snap.get("total_qty") == null ? (existing.getNurseNumber() == null ? 0 : existing.getNurseNumber()) + used : ((Number) snap.get("total_qty")).intValue();
+        int newTotal = oldTotal + req.getAddNumber();
+        existing.setMaturityTime(newValidTo);
+        existing.setNurseNumber(Math.max(newTotal - used, 0));
         customerNurseItemMapper.updateById(existing);
+        jdbc.update("UPDATE customernurseitem SET total_qty = ?, used_qty = ?, nurse_number = ?, valid_to = ?, maturity_time = ?, status = 'ACTIVE' WHERE id = ?",
+                newTotal, used, Math.max(newTotal - used, 0), newValidTo, newValidTo, id);
         List<CustomerNurseItem> single = new ArrayList<>();
         single.add(existing);
         enrichCustomerNurseItems(single);
         return existing;
     }
 
+    /** 管理端续费：变更权益后按快照单价生成待收款账单 */
+    @Transactional
+    public CustomerNurseItem renewAndBill(Integer id, RenewRequest req) {
+        CustomerNurseItem renewed = renewCustomerNurseItem(id, req);
+        Map<String, Object> snap = jdbc.queryForMap("SELECT stay_id, unit_price_snapshot, item_name_snapshot, custormer_id FROM customernurseitem WHERE id = ?", id);
+        java.math.BigDecimal price = com.neusoft.elderlycare.common.MoneyUtil.parsePrice(snap.get("unit_price_snapshot") == null ? null : String.valueOf(snap.get("unit_price_snapshot")));
+        if (price.compareTo(java.math.BigDecimal.ZERO) > 0 && snap.get("stay_id") != null) {
+            int add = req.getAddNumber();
+            List<Map<String, Object>> items = new ArrayList<>();
+            Map<String, Object> bi = new java.util.LinkedHashMap<>();
+            bi.put("feeType", "护理续费");
+            bi.put("description", "护理续费：" + snap.get("item_name_snapshot") + " ×" + add);
+            bi.put("quantity", java.math.BigDecimal.valueOf(add));
+            bi.put("unitPrice", price);
+            bi.put("amount", price.multiply(java.math.BigDecimal.valueOf(add)));
+            items.add(bi);
+            Long billId = billingService.createBill(renewed.getCustomerId(), ((Number) snap.get("stay_id")).longValue(), "护理续费", "CARE_RENEW",
+                    "CARE-RENEW-" + System.currentTimeMillis(), LocalDate.now(), null, LocalDate.now(), null, "管理端护理项目续费自动出账（待收款）", items);
+            jdbc.update("UPDATE customernurseitem SET source_bill_id = COALESCE(source_bill_id, ?) WHERE id = ?", billId, id);
+        }
+        return renewed;
+    }
+
     public void removeCustomerNurseItem(Integer id) {
         CustomerNurseItem existing = getActiveCustomerNurseItem(id);
         existing.setIsDeleted(1);
         customerNurseItemMapper.updateById(existing);
+        jdbc.update("UPDATE customernurseitem SET status = 'VOID' WHERE id = ?", id);
     }
 
     private CustomerNurseItem getActiveCustomerNurseItem(Integer id) {
@@ -521,33 +601,25 @@ public class NurseService {
     @Transactional
     public List<CustomerNurseItem> purchaseItems(Integer customerId, PurchaseRequest request) {
         customerService.getActiveCustomer(customerId);
-        if (request == null || request.getItems() == null || request.getItems().isEmpty()) {
-            throw new BusinessException(400, "请选择要购买的护理项目");
-        }
+        stayService.requireInResidence(customerId);
+        if (request == null || request.getItems() == null || request.getItems().isEmpty()) throw new BusinessException(400, "请选择要购买的护理项目");
         Set<Integer> owned = customerNurseItemMapper.selectList(new LambdaQueryWrapper<CustomerNurseItem>()
                         .eq(CustomerNurseItem::getCustomerId, customerId)
                         .and(w -> w.isNull(CustomerNurseItem::getIsDeleted).or().eq(CustomerNurseItem::getIsDeleted, 0)))
                 .stream().map(CustomerNurseItem::getItemId).collect(Collectors.toSet());
         LocalDate today = LocalDate.now();
+        Long stayId = ((Number) stayService.findInHouseStay(customerId).get("id")).longValue();
+        List<Map<String, Object>> billItems = new ArrayList<>();
+        List<Integer> createdIds = new ArrayList<>();
         for (PurchaseItem req : request.getItems()) {
-            if (req == null || req.getItemId() == null) {
-                throw new BusinessException(400, "护理项目不能为空");
-            }
-            if (owned.contains(req.getItemId())) {
-                throw new BusinessException(400, "该客户已拥有此护理项目，不能重复购买");
-            }
+            if (req == null || req.getItemId() == null) throw new BusinessException(400, "护理项目不能为空");
+            if (owned.contains(req.getItemId())) throw new BusinessException(400, "该客户已拥有此护理项目，不能重复购买");
             NurseContent item = nurseContentMapper.selectById(req.getItemId());
-            if (item == null || !active(item.getIsDeleted()) || !Integer.valueOf(1).equals(item.getStatus())) {
-                throw new BusinessException(400, "护理项目不存在或已停用");
-            }
+            if (item == null || !active(item.getIsDeleted()) || !Integer.valueOf(1).equals(item.getStatus())) throw new BusinessException(400, "护理项目不存在或已停用");
             int number = req.getNurseNumber() == null ? 1 : req.getNurseNumber();
-            if (number <= 0) {
-                throw new BusinessException(400, "购买数量必须大于0");
-            }
+            if (number <= 0) throw new BusinessException(400, "购买数量必须大于0");
             LocalDate maturity = req.getMaturityTime() == null ? today : req.getMaturityTime();
-            if (maturity.isBefore(today)) {
-                throw new BusinessException(400, "服务到期时间不能早于当前日期");
-            }
+            if (maturity.isBefore(today)) throw new BusinessException(400, "服务到期时间不能早于当前日期");
             CustomerNurseItem record = new CustomerNurseItem();
             record.setItemId(req.getItemId());
             record.setCustomerId(customerId);
@@ -557,7 +629,24 @@ public class NurseService {
             record.setBuyTime(today);
             record.setMaturityTime(maturity);
             customerNurseItemMapper.insert(record);
+            applySnapshotAndStay(record.getId(), item, stayId, today, maturity, number, "PURCHASE");
+            createdIds.add(record.getId());
             owned.add(req.getItemId());
+            java.math.BigDecimal price = com.neusoft.elderlycare.common.MoneyUtil.parsePrice(item.getServicePrice());
+            if (price.compareTo(java.math.BigDecimal.ZERO) > 0) {
+                Map<String, Object> bi = new java.util.LinkedHashMap<>();
+                bi.put("feeType", "护理项目购买");
+                bi.put("description", "购买护理项目：" + item.getNursingName() + " ×" + number);
+                bi.put("quantity", java.math.BigDecimal.valueOf(number));
+                bi.put("unitPrice", price);
+                bi.put("amount", price.multiply(java.math.BigDecimal.valueOf(number)));
+                billItems.add(bi);
+            }
+        }
+        if (!billItems.isEmpty()) {
+            Long billId = billingService.createBill(customerId, stayId, "护理项目购买", "CARE_PURCHASE", "CARE-" + System.currentTimeMillis(),
+                    today, null, today, null, "服务关注购买护理项目自动出账（待收款）", billItems);
+            for (Integer entId : createdIds) jdbc.update("UPDATE customernurseitem SET source_bill_id = ? WHERE id = ?", billId, entId);
         }
         return getCustomerNurseItems(customerId);
     }
@@ -586,16 +675,11 @@ public class NurseService {
         return records;
     }
 
-    public void deleteNurseRecord(Integer id) {
-        if (id == null) {
-            throw new BusinessException(400, "护理记录ID不能为空");
-        }
-        NurseRecord record = nurseRecordMapper.selectById(id);
-        if (record == null || record.getIsDeleted() == null || record.getIsDeleted() != 0) {
-            throw new BusinessException(404, "护理记录不存在或已移除");
-        }
-        record.setIsDeleted(1);
-        nurseRecordMapper.updateById(record);
+    public void deleteNurseRecord(Integer id, String reason) {
+        // 作废并返还已扣次数，保留作废痕迹与原因
+        UserContext.LoginUser op = UserContext.get();
+        careExecutionService.voidRecord(id, reason == null || reason.isBlank() ? "管理员作废护理记录" : reason,
+                op == null ? "管理员" : op.getNickname(), op == null ? null : op.getId());
     }
 
     public void enrichNurseRecords(List<NurseRecord> records) {

@@ -79,4 +79,62 @@ public class FinanceController {
     public Result<List<Map<String, Object>>> refunds(@RequestParam(required = false) String status) {
         return Result.ok(financeService.refunds(status));
     }
+
+    /** 执行已批准的退款：生成 BILL_REFUND 流水（退款不重新产生应收） */
+    @PostMapping("/refunds/{id}/execute")
+    public Result<Map<String, Object>> executeRefund(@PathVariable Integer id) {
+        return Result.ok("退款已执行并生成退款流水", financeService.executeRefund(id));
+    }
+
+    /** 作废收款：插入反向调整流水 */
+    @PostMapping("/payments/{txnId}/void")
+    public Result<Map<String, Object>> voidPayment(@PathVariable Long txnId, @RequestBody Map<String, Object> body) {
+        return Result.ok("收款已作废", financeService.voidPayment(txnId, body.get("reason") == null ? null : String.valueOf(body.get("reason"))));
+    }
+
+    /** 押金收取 */
+    @PostMapping("/deposits")
+    public Result<Map<String, Object>> collectDeposit(@RequestBody Map<String, Object> body) {
+        return Result.ok("押金收取成功", financeService.collectDeposit(body));
+    }
+
+    /** 押金退还 */
+    @PostMapping("/deposits/refund")
+    public Result<Map<String, Object>> refundDeposit(@RequestBody Map<String, Object> body) {
+        return Result.ok("押金退还成功", financeService.refundDeposit(body));
+    }
+
+    @GetMapping("/deposits/{stayId}")
+    public Result<Map<String, Object>> depositSummary(@PathVariable Long stayId) {
+        return Result.ok(financeService.depositSummary(stayId));
+    }
+
+    @GetMapping("/transactions")
+    public Result<List<Map<String, Object>>> transactions(@RequestParam(required = false) Long stayId,
+                                                          @RequestParam(required = false) Long billId) {
+        return Result.ok(financeService.transactions(stayId, billId));
+    }
+
+    @GetMapping("/bills/{id}/items")
+    public Result<List<Map<String, Object>>> billItems(@PathVariable Integer id) {
+        return Result.ok(financeService.billItems(id));
+    }
+
+    /** 月度自动出账（可按账期重跑，幂等） */
+    @PostMapping("/billing/run")
+    public Result<Map<String, Object>> runBilling(@RequestBody(required = false) Map<String, Object> body) {
+        String period = body == null || body.get("period") == null ? null : String.valueOf(body.get("period"));
+        return Result.ok("出账完成", financeService.runBilling(period));
+    }
+
+    @GetMapping("/billing/runs")
+    public Result<List<Map<String, Object>>> billingRuns() {
+        return Result.ok(financeService.billingRuns());
+    }
+
+    /** 退住结算单列表 */
+    @GetMapping("/settlements")
+    public Result<List<Map<String, Object>>> settlements(@RequestParam(required = false) String status) {
+        return Result.ok(financeService.settlements(status));
+    }
 }
